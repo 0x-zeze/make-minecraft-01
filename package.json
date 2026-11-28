@@ -1,0 +1,22 @@
+{
+  "name": "skyfall-isles",
+  "version": "1.0.0",
+  "description": "Skyfall Isles — a gravity-flip voxel sandbox",
+  "scripts": {
+    "shots": "node scripts/shoot.mjs"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/0x-zeze/make-minecraft-01.git"
+  },
+  "license": "MIT",
+  "bugs": {
+    "url": "https://github.com/0x-zeze/make-minecraft-01/issues"
+  },
+  "homepage": "https://github.com/0x-zeze/make-minecraft-01#readme",
+  "devDependencies": {
+    "playwright-core": "^1.65.1"
+  },
+  "private": true,
+  "type": "module"
+}

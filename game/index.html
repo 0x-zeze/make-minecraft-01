@@ -1,0 +1,1714 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>Skyfall Isles — a gravity-flip voxel sandbox</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #04060d; overflow: hidden; }
+  #view {
+    position: absolute; inset: 0; margin: auto;
+    width: 100%; height: 100%; object-fit: contain;
+    display: block; cursor: crosshair; touch-action: none;
+    image-rendering: auto;
+  }
+</style>
+</head>
+<body>
+<canvas id="view" width="1280" height="800"
+  aria-label="Skyfall Isles: an isometric voxel sandbox of two mirrored floating islands. Mine, build, and press G to flip gravity and fall up onto the underside world."></canvas>
+<script>
+(function () {
+  'use strict';
+
+  // ---------------------------------------------------------------------------
+  // View
+  // ---------------------------------------------------------------------------
+  var VW = 1280, VH = 800;
+  var HW = 22, HH = 11, BH = 22;   // isometric half-width, half-depth, block height
+
+  // ---------------------------------------------------------------------------
+  // World constants
+  // ---------------------------------------------------------------------------
+  var SX = 48, SY = 48, SZ = 30;    // world is SX x SY x SZ blocks
+  var MIRROR = 29;                  // block index map for the mirrored island
+  var R_ISLE = 19.5;
+  var REACH = 9.5;
+
+  var AIR = 0, LOAM = 1, SKYROCK = 2, CLOUDWOOD = 3, MISTLEAF = 4,
+      SUNORE = 5, DEEPORE = 6, CLOUDSTONE = 7, MISTWATER = 8;
+
+  var BLOCKS = [
+    { name: 'air',        color: '#000000', solid: false, opaque: false },
+    { name: 'loam',       color: '#7e9a5b', solid: true,  opaque: true  },
+    { name: 'skyrock',    color: '#7d8195', solid: true,  opaque: true  },
+    { name: 'cloudwood',  color: '#c8b18b', solid: true,  opaque: true  },
+    { name: 'mistleaf',   color: '#4fb7a4', solid: true,  opaque: true  },
+    { name: 'sunore',     color: '#f5c95a', solid: true,  opaque: true, glow: true },
+    { name: 'deepore',    color: '#b372e0', solid: true,  opaque: true, glow: true },
+    { name: 'cloudstone', color: '#cdd9e8', solid: true,  opaque: true  },
+    { name: 'mistwater',  color: '#3fc6d8', solid: false, opaque: false, liquid: true }
+  ];
+
+  var HOTBAR = [LOAM, CLOUDSTONE, CLOUDWOOD, MISTLEAF, SKYROCK];
+
+  // ---------------------------------------------------------------------------
+  // Small helpers
+  // ---------------------------------------------------------------------------
+  function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
+  function lerp(a, b, t) { return a + (b - a) * t; }
+  function mulberry32(a) {
+    return function () {
+      a |= 0; a = (a + 0x6D2B79F5) | 0;
+      var t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Shaded palette: 40 brightness levels per face, built once
+  // ---------------------------------------------------------------------------
+  var LEVELS = 40;
+  var FACE_MULT = [1.0, 0.80, 0.60];   // top, +x, +y
+  var COLORS = [];
+  var RGB = [];
+
+  function buildPalette() {
+    for (var t = 0; t < BLOCKS.length; t++) {
+      var hex = BLOCKS[t].color;
+      var r = parseInt(hex.slice(1, 3), 16);
+      var g = parseInt(hex.slice(3, 5), 16);
+      var b = parseInt(hex.slice(5, 7), 16);
+      RGB[t] = [r, g, b];
+      COLORS[t] = [[], [], []];
+      for (var f = 0; f < 3; f++) {
+        for (var l = 0; l < LEVELS; l++) {
+          var k = (0.26 + 1.02 * l / (LEVELS - 1)) * FACE_MULT[f];
+          COLORS[t][f][l] = 'rgb(' +
+            Math.round(clamp(r * k, 0, 255)) + ',' +
+            Math.round(clamp(g * k, 0, 255)) + ',' +
+            Math.round(clamp(b * k, 0, 255)) + ')';
+        }
+      }
+    }
+  }
+
+  // Value noise / fbm used by the seeded generator.
+  function hash2(x, y, s) {
+    var h = Math.imul(x, 374761393) ^ Math.imul(y, 668265263) ^ Math.imul(s, 1442695041);
+    h = Math.imul(h ^ (h >>> 13), 1274126177);
+    return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+  }
+  function vnoise(x, y, s) {
+    var xi = Math.floor(x), yi = Math.floor(y);
+    var xf = x - xi, yf = y - yi;
+    var u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf);
+    var a = hash2(xi, yi, s), b = hash2(xi + 1, yi, s);
+    var c = hash2(xi, yi + 1, s), d = hash2(xi + 1, yi + 1, s);
+    return lerp(lerp(a, b, u), lerp(c, d, u), v);
+  }
+  function fbm(x, y, s) {
+    return vnoise(x, y, s) * 0.55 +
+           vnoise(x * 2.03, y * 2.03, s + 7) * 0.30 +
+           vnoise(x * 4.07, y * 4.07, s + 13) * 0.15;
+  }
+
+  // ---------------------------------------------------------------------------
+  // World storage
+  // ---------------------------------------------------------------------------
+  var world = new Uint8Array(SX * SY * SZ);
+  var hmap = new Int16Array(SX * SY);
+  var pads = new Set();
+  var padList = [];
+  var seed = 7;
+  var rng = mulberry32(1);
+
+  function idx(x, y, z) { return (z * SY + y) * SX + x; }
+  function inb(x, y, z) { return x >= 0 && y >= 0 && z >= 0 && x < SX && y < SY && z < SZ; }
+  function get(x, y, z) {
+    if (!inb(x, y, z)) return AIR;
+    return world[(z * SY + y) * SX + x];
+  }
+  function put(x, y, z, t) {
+    if (!inb(x, y, z)) return;
+    world[(z * SY + y) * SX + x] = t;
+  }
+  function solidAt(x, y, z) {
+    if (x < 0 || y < 0 || z < 0 || x >= SX || y >= SY || z >= SZ) return false;
+    return BLOCKS[world[(z * SY + y) * SX + x]].solid;
+  }
+  function opaqueAt(x, y, z) {
+    if (x < 0 || y < 0 || z < 0 || x >= SX || y >= SY || z >= SZ) return false;
+    return BLOCKS[world[(z * SY + y) * SX + x]].opaque;
+  }
+  function padKey(x, y, z) { return (x * SY + y) * SZ + z; }
+
+  function addPad(x, y, z) {
+    if (!inb(x, y, z) || !solidAt(x, y, z)) return;
+    var k = padKey(x, y, z);
+    if (pads.has(k)) return;
+    pads.add(k);
+    padList.push({ x: x, y: y, z: z, key: k });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Seeded generation: one island, mirrored through the mid plane
+  // ---------------------------------------------------------------------------
+  function generate(s) {
+    seed = s;
+    var rnd = mulberry32(s * 7919 + 13);
+    world.fill(0);
+    hmap.fill(0);
+    pads.clear();
+    padList.length = 0;
+
+    var x, y, z, i, dx, dy, d;
+
+    // 1. Height field and the mirrored shell.
+    for (y = 0; y < SY; y++) {
+      for (x = 0; x < SX; x++) {
+        dx = x + 0.5 - 24;
+        dy = y + 0.5 - 24;
+        d = Math.sqrt(dx * dx + dy * dy);
+        var wob = (vnoise(x * 0.13, y * 0.13, s + 11) - 0.5) * 2;
+        var edge = R_ISLE + wob * 2.0;
+        if (d > edge) continue;
+
+        var dome = Math.sqrt(Math.max(0, 1 - (d / edge) * (d / edge)));
+        var n = fbm(x * 0.10, y * 0.10, s + 3) * 2 - 1;
+        var h = Math.round(3.4 + dome * 3.6 + n * 1.8 - (d > edge - 2.6 ? 1.4 : 0));
+        h = clamp(h, 4, 9);
+        var zb = 1 + Math.floor(vnoise(x * 0.19, y * 0.19, s + 9) * 2);
+        hmap[y * SX + x] = h;
+
+        for (z = zb; z < h; z++) {
+          var t = SKYROCK;
+          if (z === h - 1) t = LOAM;
+          else if (z >= h - 3) t = CLOUDSTONE;
+          put(x, y, z, t);
+          put(x, y, MIRROR - z, t);
+        }
+      }
+    }
+
+    // 2. Ore veins: sunore in the topside, deepore in the mirror.
+    for (i = 0; i < 34; i++) {
+      var ox = 6 + Math.floor(rnd() * (SX - 12));
+      var oy = 6 + Math.floor(rnd() * (SY - 12));
+      var hh = hmap[oy * SX + ox];
+      if (!hh) continue;
+      var oz = 2 + Math.floor(rnd() * Math.max(1, hh - 4));
+      var orad = 0.8 + rnd() * 1.4;
+      for (var dz = -2; dz <= 2; dz++) {
+        for (var oyy = -2; oyy <= 2; oyy++) {
+          for (var oxx = -2; oxx <= 2; oxx++) {
+            if (oxx * oxx + oyy * oyy + dz * dz * 1.4 > orad * orad + 0.3) continue;
+            var vz2 = oz + dz;
+            var vt = get(ox + oxx, oy + oyy, vz2);
+            if (vt === SKYROCK || vt === CLOUDSTONE) {
+              put(ox + oxx, oy + oyy, vz2, SUNORE);
+              put(ox + oxx, oy + oyy, MIRROR - vz2, DEEPORE);
+            }
+          }
+        }
+      }
+    }
+
+    // 3. Mistwater pools, mirrored as hanging pools.
+    for (i = 0; i < 7; i++) {
+      var cx = 9 + Math.floor(rnd() * (SX - 18));
+      var cy = 9 + Math.floor(rnd() * (SY - 18));
+      if (!hmap[cy * SX + cx]) continue;
+      var rr = 1.5 + rnd() * 1.5;
+      for (dy = -3; dy <= 3; dy++) {
+        for (dx = -3; dx <= 3; dx++) {
+          var px = cx + dx, py = cy + dy;
+          if (px < 1 || py < 1 || px >= SX - 1 || py >= SY - 1) continue;
+          var ph = hmap[py * SX + px];
+          if (!ph) continue;
+          if (Math.sqrt(dx * dx + dy * dy) > rr) continue;
+          if (get(px, py, ph - 1) === LOAM) {
+            put(px, py, ph - 1, MISTWATER);
+            put(px, py, MIRROR - (ph - 1), MISTWATER);
+          }
+        }
+      }
+    }
+
+    // 4. Cloudwood trees with mistleaf canopies, mirrored downward.
+    var spots = [];
+    for (i = 0; i < 70 && spots.length < 17; i++) {
+      x = 5 + Math.floor(rnd() * (SX - 10));
+      y = 5 + Math.floor(rnd() * (SY - 10));
+      var th = hmap[y * SX + x];
+      if (!th) continue;
+      if (get(x, y, th - 1) !== LOAM) continue;
+      var clash = false;
+      for (var si = 0; si < spots.length; si++) {
+        if (Math.abs(spots[si][0] - x) < 3 && Math.abs(spots[si][1] - y) < 3) { clash = true; break; }
+      }
+      if (clash) continue;
+      spots.push([x, y]);
+
+      var trunk = 2 + Math.floor(rnd() * 3);
+      for (var k = 0; k < trunk; k++) {
+        put(x, y, th + k, CLOUDWOOD);
+        put(x, y, MIRROR - (th + k), CLOUDWOOD);
+      }
+      var crown = th + trunk;
+      for (var lz = -2; lz <= 2; lz++) {
+        for (var lx = -2; lx <= 2; lx++) {
+          for (var ly = -2; ly <= 2; ly++) {
+            if (lx * lx + ly * ly + lz * lz * 1.4 > 3.6) continue;
+            var lzz = crown + lz;
+            if (get(x + lx, y + ly, lzz) === AIR) put(x + lx, y + ly, lzz, MISTLEAF);
+            if (get(x + lx, y + ly, MIRROR - lzz) === AIR) put(x + lx, y + ly, MIRROR - lzz, MISTLEAF);
+          }
+        }
+      }
+    }
+
+    // 5. Flip pads on both faces, mirroring each other.
+    var padSites = [[24, 24], [15, 30], [33, 19], [29, 31]];
+    for (i = 0; i < padSites.length; i++) {
+      var qx = padSites[i][0], qy = padSites[i][1];
+      var qh = hmap[qy * SX + qx];
+      if (!qh) continue;
+      addPad(qx, qy, qh - 1);
+      addPad(qx, qy, MIRROR - (qh - 1));
+    }
+  }
+
+  // Find a safe standing spot on the topside near the island's middle.
+  function findSpawn() {
+    var best = null, bestD = 1e9;
+    for (var y = 18; y < 30; y++) {
+      for (var x = 18; x < 30; x++) {
+        var h = hmap[y * SX + x];
+        if (!h) continue;
+        if (get(x, y, h) !== AIR) continue;
+        var d = Math.abs(x - 24) + Math.abs(y - 24);
+        if (d < bestD) { bestD = d; best = { x: x, y: y, h: h }; }
+      }
+    }
+    return best || { x: 24, y: 24, h: 6 };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Player
+  // ---------------------------------------------------------------------------
+  var player = {
+    x: 24.5, y: 24.5, z: 12, vx: 0, vy: 0, vz: 0,
+    g: -1, onGround: false, lastFlip: -99, walk: 0
+  };
+
+  var inventory = {};
+  function resetInventory() {
+    inventory = {};
+    inventory[LOAM] = 24;
+    inventory[CLOUDSTONE] = 24;
+    inventory[CLOUDWOOD] = 12;
+    inventory[MISTLEAF] = 12;
+    inventory[SKYROCK] = 20;
+    inventory[SUNORE] = 0;
+    inventory[DEEPORE] = 0;
+    inventory[MISTWATER] = 0;
+  }
+  resetInventory();
+
+  // Camera lives in view space (gravity always points "down" on screen).
+  var cam = { x: 24.5, y: 24.5, z: 10, zoom: 1, tx: 24.5, ty: 24.5, tz: 10, tzoom: 1 };
+
+  var FLIP = false;          // camera/world mirrored: gravity is SKY
+  var selected = 0;          // hotbar index
+  var dayT = 0.31;           // 0 = midnight, 0.5 = noon
+  var dayNum = 1;
+  var DAY_LEN = 150;         // seconds per full cycle
+  var elapsed = 0;
+  var toast = { text: '', sub: '', t: -99 };
+  var helpOpen = false;
+  var forcedTarget = null;   // shot staging: highlighted block
+  var shotName = null;
+  var mouse = { x: -100, y: -100, inside: false, held: false };
+  var keys = new Set();
+  var jumpQueued = false;
+  var lastMine = -99;
+  var flash = 0;
+
+  function viewZ(z) { return FLIP ? MIRROR - z : z; }
+
+  // ---------------------------------------------------------------------------
+  // Sky, light and the simulation's constants
+  // ---------------------------------------------------------------------------
+  var canvas = document.getElementById('view');
+  var ctx = canvas.getContext('2d');
+
+  var PH = 1.62, PR = 0.30;                    // player height and half-width
+  var GRAV = 21.0, JUMP_V = 7.5, WALK = 5.6;   // blocks and seconds
+  var TERM = 26.0, GOAL = 12;
+
+  var lightNow = 1;
+  var shards = 0;
+  var falls = 0;
+  var staged = false;
+  var zoomTarget = 0.72;
+  var coyote = 0;
+  var wasGround = true;
+  var minePulse = 0;
+  var shake = 0;
+  var target = null;
+  var particles = [];
+  var prng = mulberry32(1234);
+  var starList = [];
+  var lastPlace = -99;
+
+  // Sky gradient keyframes, midnight to midnight.
+  var SKY_KEYS = [
+    { t: 0.00, top: [5, 9, 24],     bot: [14, 23, 46] },
+    { t: 0.20, top: [14, 20, 44],   bot: [54, 50, 84] },
+    { t: 0.28, top: [63, 78, 138],  bot: [228, 143, 116] },
+    { t: 0.38, top: [56, 137, 186], bot: [171, 222, 234] },
+    { t: 0.50, top: [52, 133, 190], bot: [184, 230, 240] },
+    { t: 0.62, top: [58, 132, 182], bot: [190, 219, 231] },
+    { t: 0.71, top: [76, 92, 152],  bot: [232, 143, 106] },
+    { t: 0.79, top: [19, 24, 50],   bot: [58, 44, 78] },
+    { t: 1.00, top: [5, 9, 24],     bot: [14, 23, 46] }
+  ];
+
+  function mixRGB(a, b, t) {
+    return [
+      Math.round(lerp(a[0], b[0], t)),
+      Math.round(lerp(a[1], b[1], t)),
+      Math.round(lerp(a[2], b[2], t))
+    ];
+  }
+
+  function skyAt(t) {
+    t = t - Math.floor(t);
+    var i = 0;
+    while (i < SKY_KEYS.length - 2 && t > SKY_KEYS[i + 1].t) i++;
+    var a = SKY_KEYS[i], b = SKY_KEYS[i + 1];
+    var k = clamp((t - a.t) / Math.max(0.0001, b.t - a.t), 0, 1);
+    return { top: mixRGB(a.top, b.top, k), bot: mixRGB(a.bot, b.bot, k) };
+  }
+
+  function sunHeight() {
+    return clamp(Math.sin((dayT - 0.25) * Math.PI * 2) * 1.12 + 0.10, 0, 1);
+  }
+
+  function updateLight() {
+    lightNow = 0.24 + 0.76 * Math.pow(sunHeight(), 0.72);
+  }
+
+  function buildStars() {
+    starList.length = 0;
+    var sr = mulberry32(9182);
+    for (var i = 0; i < 150; i++) {
+      starList.push({
+        x: sr() * VW, y: sr() * VH * 0.82,
+        s: 0.5 + sr() * 1.5, a: 0.25 + sr() * 0.7,
+        ph: sr() * 6.283
+      });
+    }
+  }
+
+  function shadeRGB(c, k, a) {
+    return 'rgba(' +
+      Math.round(clamp(c[0] * k, 0, 255)) + ',' +
+      Math.round(clamp(c[1] * k, 0, 255)) + ',' +
+      Math.round(clamp(c[2] * k, 0, 255)) + ',' + a + ')';
+  }
+
+  // ---------------------------------------------------------------------------
+  // Collision and player physics
+  // ---------------------------------------------------------------------------
+  function bodyHits(x, y, z) {
+    var x0 = Math.floor(x - PR), x1 = Math.floor(x + PR);
+    var y0 = Math.floor(y - PR), y1 = Math.floor(y + PR);
+    var z0 = Math.floor(z + 0.002), z1 = Math.floor(z + PH - 0.002);
+    for (var zz = z0; zz <= z1; zz++)
+      for (var yy = y0; yy <= y1; yy++)
+        for (var xx = x0; xx <= x1; xx++)
+          if (solidAt(xx, yy, zz)) return true;
+    return false;
+  }
+
+  function moveAxis(axis, d) {
+    if (d === 0) return false;
+    var nx = player.x, ny = player.y, nz = player.z;
+    if (axis === 0) nx += d;
+    else if (axis === 1) ny += d;
+    else nz += d;
+
+    if (!bodyHits(nx, ny, nz)) {
+      player.x = nx; player.y = ny; player.z = nz;
+      return false;
+    }
+
+    if (axis === 2) {
+      if (d < 0) player.z = Math.floor(nz) + 1;
+      else player.z = Math.floor(nz + PH) - PH - 0.002;
+      player.vz = 0;
+      if (d * player.g > 0) player.onGround = true;
+    } else if (axis === 0) {
+      player.vx = 0;
+    } else {
+      player.vy = 0;
+    }
+    return true;
+  }
+
+  function respawn() {
+    var sp = findSpawn();
+    player.x = sp.x + 0.5;
+    player.y = sp.y + 0.5;
+    player.z = sp.h + 0.05;
+    player.vx = player.vy = player.vz = 0;
+    player.g = -1;
+    player.onGround = false;
+    player.walk = 0;
+    FLIP = false;
+    jumpQueued = false;
+    coyote = 0;
+  }
+
+  function flipGravity() {
+    if (elapsed - player.lastFlip < 0.55) return;
+    player.lastFlip = elapsed;
+    player.g = -player.g;
+    FLIP = player.g > 0;
+    player.vz *= 0.2;
+    player.onGround = false;
+    coyote = 0;
+    flash = 1;
+    shake = 0.4;
+    toast = {
+      text: FLIP ? 'GRAVITY FLIPPED' : 'GRAVITY RESTORED',
+      sub: FLIP ? 'the sky is your floor now' : 'the isles pull you down again',
+      t: 2.4
+    };
+    spawnBurst(player.x, player.y, player.z + PH * 0.5, 24);
+  }
+
+  function stepPlayer(dt) {
+    var f = 0, s = 0;
+    if (keys.has('KeyW') || keys.has('ArrowUp')) f += 1;
+    if (keys.has('KeyS') || keys.has('ArrowDown')) f -= 1;
+    if (keys.has('KeyD') || keys.has('ArrowRight')) s += 1;
+    if (keys.has('KeyA') || keys.has('ArrowLeft')) s -= 1;
+    if (f !== 0 && s !== 0) { f *= 0.70710678; s *= 0.70710678; }
+
+    // Screen-aligned walking: W goes up the isometric screen, D to the right.
+    var mx = (-f + s) * 0.70710678;
+    var my = (-f - s) * 0.70710678;
+
+    var accel = player.onGround ? 17 : 4.6;
+    var k = Math.min(1, accel * dt);
+    player.vx = lerp(player.vx, mx * WALK, k);
+    player.vy = lerp(player.vy, my * WALK, k);
+
+    player.onGround = false;
+    if (jumpQueued) {
+      if (coyote > 0) {
+        player.vz = -player.g * JUMP_V;
+        coyote = 0;
+        spawnDust(player.x, player.y, player.z + PH * 0.5, 6);
+      }
+      jumpQueued = false;
+    }
+
+    player.vz += player.g * GRAV * dt;
+    player.vz = clamp(player.vz, -TERM, TERM);
+    var preVz = player.vz;
+
+    moveAxis(0, player.vx * dt);
+    moveAxis(1, player.vy * dt);
+    moveAxis(2, player.vz * dt);
+
+    if (player.onGround) {
+      coyote = 0.09;
+      if (!wasGround && Math.abs(preVz) > 12) {
+        spawnDust(player.x, player.y, player.z + (FLIP ? PH : 0), 10);
+        shake = Math.max(shake, 0.15);
+      }
+    } else {
+      coyote -= dt;
+    }
+    wasGround = player.onGround;
+
+    var speed = Math.sqrt(player.vx * player.vx + player.vy * player.vy);
+    player.speed = speed;
+    if (player.onGround) player.walk += speed * dt * 1.7;
+
+    var side = player.vx - player.vy;
+    if (side > 0.5) player.face = 1;
+    else if (side < -0.5) player.face = -1;
+
+    if (player.z < -3.5 || player.z > SZ + 3.5) {
+      falls++;
+      respawn();
+      flash = 0.55;
+      toast = { text: 'LOST TO THE SKY', sub: 'the isle catches you again', t: 2.2 };
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Breaking, placing and picking
+  // ---------------------------------------------------------------------------
+  function faceNormal(face) {
+    if (face === 0) return [0, 0, FLIP ? -1 : 1];
+    if (face === 1) return [1, 0, 0];
+    return [0, 1, 0];
+  }
+
+  function canPlaceAt(bx, by, bz) {
+    if (!inb(bx, by, bz)) return false;
+    var t = get(bx, by, bz);
+    if (t !== AIR && t !== MISTWATER) return false;
+    if (bx + 1 > player.x - PR && bx < player.x + PR &&
+        by + 1 > player.y - PR && by < player.y + PR &&
+        bz + 1 > player.z && bz < player.z + PH) return false;
+    return true;
+  }
+
+  function mineAt(hit) {
+    if (!hit) return;
+    var t = get(hit.x, hit.y, hit.z);
+    if (t === AIR) return;
+    put(hit.x, hit.y, hit.z, AIR);
+    inventory[t] = (inventory[t] || 0) + 1;
+
+    if (t === SUNORE || t === DEEPORE) {
+      shards++;
+      if (shards === GOAL) {
+        toast = { text: 'THE ISLES ARE RESTORED', sub: 'all ' + GOAL + ' shards are home', t: 3.4 };
+        flash = 0.5;
+      } else {
+        toast = {
+          text: BLOCKS[t].name.toUpperCase() + ' SHARD',
+          sub: shards + ' of ' + GOAL + ' recovered',
+          t: 1.5
+        };
+      }
+      spawnBurst(hit.x + 0.5, hit.y + 0.5, hit.z + 0.5, 10, true);
+    }
+
+    spawnBreak(hit.x, hit.y, hit.z, t);
+    minePulse = 1;
+    shake = Math.max(shake, 0.1);
+  }
+
+  function placeAt(hit) {
+    if (!hit) return;
+    var n = faceNormal(hit.face);
+    var bx = hit.x + n[0], by = hit.y + n[1], bz = hit.z + n[2];
+    var t = HOTBAR[selected];
+
+    if (!inventory[t]) {
+      toast = { text: 'NO ' + BLOCKS[t].name.toUpperCase() + ' LEFT', sub: 'mine more of it first', t: 1.4 };
+      return;
+    }
+    if (!canPlaceAt(bx, by, bz)) return;
+
+    put(bx, by, bz, t);
+    inventory[t]--;
+    spawnDust(bx + 0.5, by + 0.5, bz + 0.5, 5);
+    minePulse = 1;
+  }
+
+  function inQuad(px, py, ax, ay, bx, by, cx, cy, dx, dy) {
+    var s1 = (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+    var s2 = (cx - bx) * (py - by) - (cy - by) * (px - bx);
+    var s3 = (dx - cx) * (py - cy) - (dy - cy) * (px - cx);
+    var s4 = (ax - dx) * (py - dy) - (ay - dy) * (px - dx);
+    return (s1 >= 0 && s2 >= 0 && s3 >= 0 && s4 >= 0) ||
+           (s1 <= 0 && s2 <= 0 && s3 <= 0 && s4 <= 0);
+  }
+
+  function pickBlock(mx, my) {
+    var halfW = HW * cam.zoom, halfH = HH * cam.zoom, bh = BH * cam.zoom;
+    var camdx = cam.x - cam.y, camdy = cam.x + cam.y;
+    var best = null, bestD = -1e9;
+
+    for (var z = 0; z < SZ; z++) {
+      for (var y = 0; y < SY; y++) {
+        var row = (z * SY + y) * SX;
+        for (var x = 0; x < SX; x++) {
+          var t = world[row + x];
+          if (!t || !BLOCKS[t].opaque) continue;
+
+          var vz0 = FLIP ? MIRROR - z - 1 : z;
+          var bx = VW * 0.5 + ((x - y) - camdx) * halfW;
+          var by = VH * 0.5 + ((x + y) - camdy) * halfH - (vz0 - cam.z) * bh;
+
+          if (mx < bx - halfW - 2 || mx > bx + halfW + 2) continue;
+          if (my < by - bh - 2 || my > by + halfH * 2 + 2) continue;
+
+          var upZ = FLIP ? z - 1 : z + 1;
+          var face = -1;
+
+          if (!opaqueAt(x, y, upZ)) {
+            var ty = by - bh;
+            if (inQuad(mx, my,
+              bx, ty, bx + halfW, ty + halfH,
+              bx, ty + halfH * 2, bx - halfW, ty + halfH)) face = 0;
+          }
+          if (face < 0 && !opaqueAt(x + 1, y, z)) {
+            if (inQuad(mx, my,
+              bx + halfW, by + halfH, bx, by + halfH * 2,
+              bx, by + halfH * 2 - bh, bx + halfW, by + halfH - bh)) face = 1;
+          }
+          if (face < 0 && !opaqueAt(x, y + 1, z)) {
+            if (inQuad(mx, my,
+              bx - halfW, by + halfH, bx - halfW, by + halfH - bh,
+              bx, by + halfH * 2 - bh, bx, by + halfH * 2)) face = 2;
+          }
+          if (face < 0) continue;
+
+          var d = x + y + vz0 * 0.92;
+          if (d > bestD) {
+            bestD = d;
+            best = { x: x, y: y, z: z, face: face, bx: bx, by: by, vz0: vz0 };
+          }
+        }
+      }
+    }
+    return best;
+  }
+
+  function updateTarget() {
+    if (forcedTarget) {
+      target = forcedTarget;
+      return;
+    }
+    if (!mouse.inside) { target = null; return; }
+    target = pickBlock(mouse.x, mouse.y);
+  }
+
+  function updateCamera(dt, snap) {
+    cam.tx = player.x;
+    cam.ty = player.y;
+    cam.tz = viewZ(player.z + PH * 0.45);
+    cam.tzoom = zoomTarget;
+
+    var k = snap ? 1 : 1 - Math.exp(-dt * 7.5);
+    var kz = snap ? 1 : 1 - Math.exp(-dt * 9);
+    cam.x = lerp(cam.x, cam.tx, k);
+    cam.y = lerp(cam.y, cam.ty, k);
+    cam.z = lerp(cam.z, cam.tz, kz);
+    cam.zoom = lerp(cam.zoom, cam.tzoom, snap ? 1 : 1 - Math.exp(-dt * 8));
+  }
+
+  function step(dt) {
+    elapsed += dt;
+    dayT += dt / DAY_LEN;
+    if (dayT >= 1) { dayT -= 1; dayNum++; }
+    updateLight();
+
+    stepPlayer(dt);
+    updateTarget();
+    updateParticles(dt);
+    updateCamera(dt, false);
+
+    if (toast.t > -50) toast.t -= dt;
+    if (flash > 0) flash = Math.max(0, flash - dt * 1.5);
+    if (minePulse > 0) minePulse = Math.max(0, minePulse - dt * 3.5);
+    if (shake > 0) shake = Math.max(0, shake - dt * 2.2);
+
+    if (mouse.held && target && elapsed - lastMine > 0.17) {
+      mineAt(target);
+      lastMine = elapsed;
+    }
+    if (mouse.rightHeld && target && elapsed - lastPlace > 0.20) {
+      placeAt(target);
+      lastPlace = elapsed;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Sky
+  // ---------------------------------------------------------------------------
+  function drawSky() {
+    var st = skyAt(dayT);
+    var grad = ctx.createLinearGradient(0, 0, 0, VH);
+    grad.addColorStop(0, 'rgb(' + st.top[0] + ',' + st.top[1] + ',' + st.top[2] + ')');
+    grad.addColorStop(1, 'rgb(' + st.bot[0] + ',' + st.bot[1] + ',' + st.bot[2] + ')');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, VW, VH);
+
+    var night = clamp(1 - sunHeight() * 2.2, 0, 1);
+    if (night > 0.01) {
+      for (var i = 0; i < starList.length; i++) {
+        var star = starList[i];
+        var tw = 0.65 + 0.35 * Math.sin(elapsed * 1.7 + star.ph);
+        ctx.globalAlpha = clamp(star.a * tw * night, 0, 1);
+        ctx.fillStyle = '#dcecff';
+        ctx.fillRect(star.x, star.y, star.s, star.s);
+      }
+      ctx.globalAlpha = 1;
+    }
+
+    var p = (dayT - 0.25) / 0.5;
+    if (p >= 0 && p <= 1) {
+      var sx = VW * 0.08 + p * VW * 0.84;
+      var sy = VH * 0.58 - Math.sin(p * Math.PI) * VH * 0.40;
+      var glow = ctx.createRadialGradient(sx, sy, 8, sx, sy, 110);
+      glow.addColorStop(0, 'rgba(255,246,214,0.95)');
+      glow.addColorStop(0.22, 'rgba(255,224,150,0.55)');
+      glow.addColorStop(1, 'rgba(255,210,120,0)');
+      ctx.fillStyle = glow;
+      ctx.beginPath();
+      ctx.arc(sx, sy, 110, 0, 6.2832);
+      ctx.fill();
+      ctx.fillStyle = '#fff8dc';
+      ctx.beginPath();
+      ctx.arc(sx, sy, 27, 0, 6.2832);
+      ctx.fill();
+    }
+
+    var mp = ((dayT - 0.75 + 2) % 1) / 0.5;
+    if (mp >= 0 && mp <= 1) {
+      var mxp = VW * 0.08 + mp * VW * 0.84;
+      var myp = VH * 0.58 - Math.sin(mp * Math.PI) * VH * 0.40;
+      var mglow = ctx.createRadialGradient(mxp, myp, 4, mxp, myp, 70);
+      mglow.addColorStop(0, 'rgba(214,232,255,0.55)');
+      mglow.addColorStop(1, 'rgba(160,196,255,0)');
+      ctx.fillStyle = mglow;
+      ctx.beginPath();
+      ctx.arc(mxp, myp, 70, 0, 6.2832);
+      ctx.fill();
+      ctx.fillStyle = '#e6f0ff';
+      ctx.beginPath();
+      ctx.arc(mxp, myp, 20, 0, 6.2832);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(150,178,216,0.55)';
+      ctx.beginPath();
+      ctx.arc(mxp - 5, myp - 4, 5, 0, 6.2832);
+      ctx.arc(mxp + 7, myp + 5, 3.5, 0, 6.2832);
+      ctx.fill();
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Isometric world drawing
+  // ---------------------------------------------------------------------------
+  var drawList = [];
+
+  function levelFor(t, x, y, z) {
+    var lv = lightNow * (LEVELS - 1);
+    if (BLOCKS[t].glow) lv = Math.max(lv, 0.74 * (LEVELS - 1));
+    lv += (hash2(x * 13 + z * 7, y * 11 + z * 3, seed) - 0.5) * 2.4;
+    return clamp(Math.round(lv), 0, LEVELS - 1);
+  }
+
+  function buildDrawList() {
+    drawList.length = 0;
+    var halfW = HW * cam.zoom, halfH = HH * cam.zoom, bh = BH * cam.zoom;
+    var camdx = cam.x - cam.y, camdy = cam.x + cam.y;
+
+    for (var z = 0; z < SZ; z++) {
+      for (var y = 0; y < SY; y++) {
+        var row = (z * SY + y) * SX;
+        for (var x = 0; x < SX; x++) {
+          var t = world[row + x];
+          if (!t) continue;
+          var B = BLOCKS[t];
+          var vz0 = FLIP ? MIRROR - z - 1 : z;
+          var upZ = FLIP ? z - 1 : z + 1;
+
+          var f = 0;
+          if (B.liquid) {
+            if (opaqueAt(x, y, upZ) || get(x, y, upZ) === MISTWATER) continue;
+            f = 1;
+          } else if (B.opaque) {
+            if (!opaqueAt(x, y, upZ)) f |= 1;
+            if (!opaqueAt(x + 1, y, z)) f |= 2;
+            if (!opaqueAt(x, y + 1, z)) f |= 4;
+            if (!f) continue;
+          } else {
+            continue;
+          }
+
+          var bx = VW * 0.5 + ((x - y) - camdx) * halfW;
+          var by = VH * 0.5 + ((x + y) - camdy) * halfH - (vz0 - cam.z) * bh;
+          if (bx + halfW < -60 || bx - halfW > VW + 60) continue;
+          if (by + halfH * 2 < -60 || by - bh > VH + 60) continue;
+
+          drawList.push({
+            x: x, y: y, z: z, t: t, vz0: vz0, f: f, bx: bx, by: by,
+            d: x + y + vz0 * 0.92
+          });
+        }
+      }
+    }
+    drawList.sort(function (a, b) { return a.d - b.d; });
+  }
+
+  function drawWorld() {
+    buildDrawList();
+    var halfW = HW * cam.zoom, halfH = HH * cam.zoom, bh = BH * cam.zoom;
+
+    for (var i = 0; i < drawList.length; i++) {
+      var b = drawList[i];
+      var bx = b.bx, by = b.by;
+
+      if (BLOCKS[b.t].liquid) {
+        ctx.beginPath();
+        ctx.moveTo(bx, by - bh);
+        ctx.lineTo(bx + halfW, by + halfH - bh);
+        ctx.lineTo(bx, by + halfH * 2 - bh);
+        ctx.lineTo(bx - halfW, by + halfH - bh);
+        ctx.closePath();
+        ctx.fillStyle = 'rgba(84,208,224,0.62)';
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(196,248,255,0.45)';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        continue;
+      }
+
+      var lev = levelFor(b.t, b.x, b.y, b.z);
+
+      if (b.f & 2) {
+        ctx.beginPath();
+        ctx.moveTo(bx + halfW, by + halfH);
+        ctx.lineTo(bx, by + halfH * 2);
+        ctx.lineTo(bx, by + halfH * 2 - bh);
+        ctx.lineTo(bx + halfW, by + halfH - bh);
+        ctx.closePath();
+        ctx.fillStyle = COLORS[b.t][1][lev];
+        ctx.fill();
+      }
+      if (b.f & 4) {
+        ctx.beginPath();
+        ctx.moveTo(bx - halfW, by + halfH);
+        ctx.lineTo(bx - halfW, by + halfH - bh);
+        ctx.lineTo(bx, by + halfH * 2 - bh);
+        ctx.lineTo(bx, by + halfH * 2);
+        ctx.closePath();
+        ctx.fillStyle = COLORS[b.t][2][lev];
+        ctx.fill();
+      }
+      if (b.f & 1) {
+        ctx.beginPath();
+        ctx.moveTo(bx, by - bh);
+        ctx.lineTo(bx + halfW, by + halfH - bh);
+        ctx.lineTo(bx, by + halfH * 2 - bh);
+        ctx.lineTo(bx - halfW, by + halfH - bh);
+        ctx.closePath();
+        ctx.fillStyle = COLORS[b.t][0][lev];
+        ctx.fill();
+      }
+    }
+
+    var night = clamp(1 - sunHeight(), 0, 1);
+    if (night > 0.02) {
+      ctx.fillStyle = 'rgba(17,25,62,' + (0.30 * night).toFixed(3) + ')';
+      ctx.fillRect(0, 0, VW, VH);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Particles
+  // ---------------------------------------------------------------------------
+  function addParticle(x, y, z, vx, vy, vz, color, size, life) {
+    particles.push({ x: x, y: y, z: z, vx: vx, vy: vy, vz: vz, c: color, s: size, l: life, m: life });
+  }
+
+  function spawnBreak(x, y, z, t) {
+    var col = RGB[t] || [214, 226, 236];
+    for (var i = 0; i < 12; i++) {
+      addParticle(
+        x + 0.15 + prng() * 0.7, y + 0.15 + prng() * 0.7, z + 0.15 + prng() * 0.7,
+        (prng() - 0.5) * 5.5, (prng() - 0.5) * 5.5, (prng() - 0.15) * 5.5,
+        col, 1.8 + prng() * 2.8, 0.45 + prng() * 0.4
+      );
+    }
+  }
+
+  function spawnDust(x, y, z, n) {
+    for (var i = 0; i < n; i++) {
+      addParticle(
+        x + (prng() - 0.5) * 0.5, y + (prng() - 0.5) * 0.5, z + (prng() - 0.5) * 0.3,
+        (prng() - 0.5) * 2.6, (prng() - 0.5) * 2.6, (prng() - 0.5) * 1.6,
+        [206, 226, 236], 1.5 + prng() * 2, 0.3 + prng() * 0.35
+      );
+    }
+  }
+
+  function spawnBurst(x, y, z, n, gold) {
+    var col = gold ? [246, 205, 96] : [110, 232, 214];
+    for (var i = 0; i < n; i++) {
+      addParticle(
+        x, y, z,
+        (prng() - 0.5) * 7, (prng() - 0.5) * 7, (prng() - 0.5) * 7,
+        col, 1.6 + prng() * 2.4, 0.4 + prng() * 0.5
+      );
+    }
+  }
+
+  function updateParticles(dt) {
+    for (var i = particles.length - 1; i >= 0; i--) {
+      var p = particles[i];
+      p.vz += player.g * 16 * dt;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.z += p.vz * dt;
+      p.l -= dt;
+      if (p.l <= 0) particles.splice(i, 1);
+    }
+  }
+
+  function drawParticles() {
+    var halfW = HW * cam.zoom, halfH = HH * cam.zoom, bh = BH * cam.zoom;
+    for (var i = 0; i < particles.length; i++) {
+      var p = particles[i];
+      var vz = viewZ(p.z);
+      var px = VW * 0.5 + ((p.x - p.y) - (cam.x - cam.y)) * halfW;
+      var py = VH * 0.5 + ((p.x + p.y) - (cam.x + cam.y)) * halfH - (vz - cam.z) * bh;
+      var k = clamp(p.l / p.m, 0, 1);
+      ctx.globalAlpha = k;
+      ctx.fillStyle = 'rgb(' + p.c[0] + ',' + p.c[1] + ',' + p.c[2] + ')';
+      var sz = p.s * k * Math.max(0.7, cam.zoom);
+      ctx.fillRect(px - sz * 0.5, py - sz * 0.5, sz, sz);
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  // ---------------------------------------------------------------------------
+  // The explorer
+  // ---------------------------------------------------------------------------
+  function drawPlayer() {
+    var halfW = HW * cam.zoom, halfH = HH * cam.zoom, bh = BH * cam.zoom;
+    var vzFeet = FLIP ? MIRROR - (player.z + PH) : player.z;
+    var px = VW * 0.5 + ((player.x - player.y) - (cam.x - cam.y)) * halfW;
+    var py = VH * 0.5 + ((player.x + player.y) - (cam.x + cam.y)) * halfH - (vzFeet - cam.z) * bh;
+    var s = Math.max(0.62, cam.zoom);
+    var face = player.face || 1;
+    var spd = player.speed || 0;
+    var bob = player.onGround ? Math.abs(Math.sin(player.walk * 2.2)) * 2.2 * s : 0;
+
+    ctx.save();
+    ctx.translate(px, py);
+
+    ctx.globalAlpha = 0.32;
+    ctx.fillStyle = '#04070f';
+    ctx.beginPath();
+    ctx.ellipse(0, 1.5 * s, 12.5 * s, 4.4 * s, 0, 0, 6.2832);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+
+    ctx.translate(0, -bob);
+
+    var swing = spd > 0.5 ? Math.sin(player.walk * 2.2) * 3.4 * s : 0;
+
+    // legs
+    ctx.fillStyle = '#25314c';
+    rr(-7.5 * s + swing * 0.4, -12.5 * s, 6.5 * s, 13 * s, 2.4 * s); ctx.fill();
+    rr(1 * s - swing * 0.4, -12.5 * s, 6.5 * s, 13 * s, 2.4 * s); ctx.fill();
+    ctx.fillStyle = '#16223a';
+    rr(-8 * s + swing * 0.4, -3.5 * s, 7.5 * s, 4 * s, 1.8 * s); ctx.fill();
+    rr(0.8 * s - swing * 0.4, -3.5 * s, 7.5 * s, 4 * s, 1.8 * s); ctx.fill();
+
+    // backpack sits on the far side of the facing direction
+    ctx.fillStyle = '#a87b51';
+    rr(-face * 5.5 * s - 6 * s, -23 * s, 12 * s, 15 * s, 3 * s); ctx.fill();
+    ctx.fillStyle = '#7f5a39';
+    rr(-face * 5.5 * s - 6 * s, -15 * s, 12 * s, 3 * s, 1.5 * s); ctx.fill();
+
+    // torso
+    ctx.fillStyle = '#33496e';
+    rr(-9.5 * s, -25 * s, 19 * s, 16 * s, 4.5 * s); ctx.fill();
+    ctx.fillStyle = '#405c88';
+    rr(-9.5 * s, -25 * s, 8 * s, 16 * s, 4.5 * s); ctx.fill();
+    ctx.fillStyle = '#5fe0c8';
+    rr(-8.5 * s, -20.5 * s, 17 * s, 3 * s, 1.5 * s); ctx.fill();
+
+    // scarf trailing behind
+    ctx.fillStyle = '#46c9b4';
+    rr(-face * 3 * s - 9 * s, -26.5 * s, 11 * s, 5 * s, 2.2 * s); ctx.fill();
+
+    // arms
+    ctx.fillStyle = '#2a3d5e';
+    rr(-12.5 * s, -23.5 * s, 4.5 * s, 11 * s, 2 * s); ctx.fill();
+    rr(8 * s, -23.5 * s, 4.5 * s, 11 * s, 2 * s); ctx.fill();
+
+    // head
+    ctx.fillStyle = '#f2c9a2';
+    ctx.beginPath();
+    ctx.arc(0, -30.5 * s, 6.6 * s, 0, 6.2832);
+    ctx.fill();
+
+    // helmet
+    ctx.fillStyle = '#21304e';
+    ctx.beginPath();
+    ctx.arc(0, -31.5 * s, 7.2 * s, Math.PI, Math.PI * 2);
+    ctx.fill();
+    ctx.fillRect(-7.2 * s, -31.5 * s, 14.4 * s, 2.6 * s);
+
+    // visor
+    ctx.fillStyle = '#a5edff';
+    rr(face * 0.6 * s - 4.6 * s, -31.8 * s, 9.2 * s, 4.2 * s, 1.8 * s); ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,0.75)';
+    rr(face * 0.6 * s - 3.4 * s, -31.2 * s, 3 * s, 1.5 * s, 0.7 * s); ctx.fill();
+
+    // antenna
+    ctx.strokeStyle = '#7be8d4';
+    ctx.lineWidth = 1.6 * s;
+    ctx.beginPath();
+    ctx.moveTo(-2 * s, -38 * s);
+    ctx.lineTo(-2 * s, -42 * s);
+    ctx.stroke();
+    ctx.fillStyle = '#7be8d4';
+    ctx.beginPath();
+    ctx.arc(-2 * s, -42.6 * s, 1.7 * s, 0, 6.2832);
+    ctx.fill();
+
+    // pickaxe in the leading hand while a block is in reach
+    if (target && !helpOpen) {
+      ctx.strokeStyle = '#c9a26b';
+      ctx.lineWidth = 2.4 * s;
+      ctx.beginPath();
+      ctx.moveTo(face * 9 * s, -17 * s);
+      ctx.lineTo(face * 17 * s, -30 * s);
+      ctx.stroke();
+      ctx.strokeStyle = '#cfe6f2';
+      ctx.lineWidth = 3 * s;
+      ctx.beginPath();
+      ctx.moveTo(face * 13 * s, -33 * s);
+      ctx.lineTo(face * 21 * s, -27 * s);
+      ctx.stroke();
+    }
+
+    // gravity chevrons, pointing the way the world pulls
+    var dir = FLIP ? -1 : 1;
+    ctx.strokeStyle = 'rgba(111,235,214,0.9)';
+    ctx.lineWidth = 2 * s;
+    for (var g = 0; g < 2; g++) {
+      var gy = -50 * s + g * 7 * s;
+      ctx.beginPath();
+      ctx.moveTo(-5 * s, gy);
+      ctx.lineTo(0, gy + dir * 5 * s);
+      ctx.lineTo(5 * s, gy);
+      ctx.stroke();
+    }
+
+    ctx.restore();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Target outline
+  // ---------------------------------------------------------------------------
+  function drawTargetOutline() {
+    if (!target || helpOpen) return;
+    var halfW = HW * cam.zoom, halfH = HH * cam.zoom, bh = BH * cam.zoom;
+    var x = target.x, y = target.y, z = target.z;
+    var vz0 = FLIP ? MIRROR - z - 1 : z;
+    var bx = VW * 0.5 + ((x - y) - (cam.x - cam.y)) * halfW;
+    var by = VH * 0.5 + ((x + y) - (cam.x + cam.y)) * halfH - (vz0 - cam.z) * bh;
+
+    ctx.beginPath();
+    if (target.face === 0) {
+      var ty = by - bh;
+      ctx.moveTo(bx, ty);
+      ctx.lineTo(bx + halfW, ty + halfH);
+      ctx.lineTo(bx, ty + halfH * 2);
+      ctx.lineTo(bx - halfW, ty + halfH);
+    } else if (target.face === 1) {
+      ctx.moveTo(bx + halfW, by + halfH);
+      ctx.lineTo(bx, by + halfH * 2);
+      ctx.lineTo(bx, by + halfH * 2 - bh);
+      ctx.lineTo(bx + halfW, by + halfH - bh);
+    } else {
+      ctx.moveTo(bx - halfW, by + halfH);
+      ctx.lineTo(bx - halfW, by + halfH - bh);
+      ctx.lineTo(bx, by + halfH * 2 - bh);
+      ctx.lineTo(bx, by + halfH * 2);
+    }
+    ctx.closePath();
+
+    ctx.strokeStyle = 'rgba(95,224,200,0.35)';
+    ctx.lineWidth = 6;
+    ctx.stroke();
+    ctx.strokeStyle = 'rgba(255,255,255,0.95)';
+    ctx.lineWidth = 1.8;
+    ctx.stroke();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Interface drawing helpers
+  // ---------------------------------------------------------------------------
+  function rr(x, y, w, h, r) {
+    r = Math.min(r, w * 0.5, h * 0.5);
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+
+  function text(str, x, y, size, color, align, weight) {
+    ctx.font = (weight || 600) + ' ' + size + 'px "Trebuchet MS", ui-sans-serif, system-ui, sans-serif';
+    ctx.textAlign = align || 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = color;
+    ctx.fillText(str, x, y);
+  }
+
+  function panel(x, y, w, h, r) {
+    rr(x, y, w, h, r);
+    ctx.fillStyle = 'rgba(6,13,28,0.64)';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(126,220,236,0.22)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  }
+
+  function drawCubeIcon(cx, cy, size, t) {
+    var a = size * 0.5, bv = size * 0.26, ch = size * 0.5;
+    var lt = clamp(lightNow * 1.15 + 0.15, 0.35, 1);
+    ctx.beginPath();
+    ctx.moveTo(cx, cy - ch);
+    ctx.lineTo(cx + a, cy - ch + bv);
+    ctx.lineTo(cx, cy - ch + bv * 2);
+    ctx.lineTo(cx - a, cy - ch + bv);
+    ctx.closePath();
+    ctx.fillStyle = shadeRGB(RGB[t], 1.0 * lt, 1);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(cx + a, cy - ch + bv);
+    ctx.lineTo(cx, cy - ch + bv * 2);
+    ctx.lineTo(cx, cy + bv);
+    ctx.lineTo(cx + a, cy);
+    ctx.closePath();
+    ctx.fillStyle = shadeRGB(RGB[t], 0.62 * lt, 1);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(cx - a, cy - ch + bv);
+    ctx.lineTo(cx, cy - ch + bv * 2);
+    ctx.lineTo(cx, cy + bv);
+    ctx.lineTo(cx - a, cy);
+    ctx.closePath();
+    ctx.fillStyle = shadeRGB(RGB[t], 0.44 * lt, 1);
+    ctx.fill();
+  }
+
+  function pad2(n) { return n < 10 ? '0' + n : '' + n; }
+
+  // ---------------------------------------------------------------------------
+  // HUD
+  // ---------------------------------------------------------------------------
+  function drawHUD() {
+    var ink = '#ecf7ff';
+    var mute = 'rgba(214,232,246,0.56)';
+    var accent = '#5fe0c8';
+    var gold = '#f6cd63';
+
+    panel(22, 22, 304, 122, 16);
+    text('SKYFALL ISLES', 40, 48, 21, ink, 'left', 800);
+    text('two isles, one sky', 40, 68, 12, mute, 'left', 500);
+    text('SHARDS', 40, 94, 10, mute, 'left', 700);
+    text(shards + ' / ' + GOAL, 40, 117, 22, gold, 'left', 800);
+
+    rr(128, 111, 178, 7, 4);
+    ctx.fillStyle = 'rgba(255,255,255,0.12)';
+    ctx.fill();
+    if (shards > 0) {
+      rr(128, 111, Math.max(4, 178 * clamp(shards / GOAL, 0, 1)), 7, 4);
+      ctx.fillStyle = gold;
+      ctx.fill();
+    }
+    text('FALLS ' + falls, 306, 94, 10, mute, 'right', 700);
+
+    panel(VW - 250, 22, 228, 122, 16);
+    var mins = Math.floor(dayT * 1440);
+    text('DAY ' + dayNum, VW - 228, 46, 18, ink, 'left', 800);
+    text(pad2(Math.floor(mins / 60)) + ':' + pad2(mins % 60), VW - 42, 46, 16, mute, 'right', 700);
+
+    ctx.beginPath();
+    ctx.arc(VW - 208, 88, 15, 0, 6.2832);
+    ctx.fillStyle = FLIP ? 'rgba(95,224,200,0.20)' : 'rgba(255,255,255,0.10)';
+    ctx.fill();
+    ctx.strokeStyle = FLIP ? accent : 'rgba(214,232,246,0.42)';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    var dir = FLIP ? -1 : 1;
+    ctx.strokeStyle = FLIP ? accent : ink;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(VW - 213, 88 - dir * 3);
+    ctx.lineTo(VW - 208, 88 + dir * 4);
+    ctx.lineTo(VW - 203, 88 - dir * 3);
+    ctx.stroke();
+    text(FLIP ? 'GRAVITY UP' : 'GRAVITY DOWN', VW - 184, 84, 13, FLIP ? accent : ink, 'left', 800);
+    text(FLIP ? 'the underside is your floor' : 'G flips it', VW - 184, 101, 10, mute, 'left', 500);
+    text('H  help', VW - 42, 122, 10, mute, 'right', 600);
+
+    // hotbar
+    var bw = 62, bhh = 68, gap = 10;
+    var total = 5 * bw + 4 * gap;
+    var x0 = VW * 0.5 - total * 0.5;
+    var y0 = VH - bhh - 26;
+    var selT = HOTBAR[selected];
+    var selN = inventory[selT] || 0;
+    text(BLOCKS[selT].name.toUpperCase() + '  ·  ' + selN, VW * 0.5, y0 - 30, 12, accent, 'center', 700);
+
+    for (var i = 0; i < 5; i++) {
+      var sx = x0 + i * (bw + gap);
+      var sy = y0 - (i === selected ? 8 : 0);
+      var t = HOTBAR[i];
+      rr(sx, sy, bw, bhh, 12);
+      ctx.fillStyle = i === selected ? 'rgba(18,42,56,0.90)' : 'rgba(6,13,28,0.68)';
+      ctx.fill();
+      ctx.strokeStyle = i === selected ? accent : 'rgba(255,255,255,0.14)';
+      ctx.lineWidth = i === selected ? 2 : 1;
+      ctx.stroke();
+
+      drawCubeIcon(sx + bw * 0.5, sy + bhh * 0.47, 30, t);
+      text('' + (i + 1), sx + 9, sy + 14, 10, mute, 'left', 700);
+      var n = inventory[t] || 0;
+      text('' + n, sx + bw - 9, sy + bhh - 13, 12, n ? ink : 'rgba(255,255,255,0.28)', 'right', 700);
+    }
+
+    // block under the cursor
+    if (target && mouse.inside && !helpOpen) {
+      var bt = get(target.x, target.y, target.z);
+      if (bt) {
+        var w2 = 182, h2 = 46;
+        var lx = clamp(mouse.x + 18, 8, VW - w2 - 8);
+        var ly = clamp(mouse.y - 60, 8, VH - h2 - 8);
+        rr(lx, ly, w2, h2, 10);
+        ctx.fillStyle = 'rgba(5,11,24,0.82)';
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(126,220,236,0.28)';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        text(BLOCKS[bt].name.toUpperCase(), lx + 12, ly + 16, 12, ink, 'left', 800);
+        text('LMB break  ·  RMB place', lx + 12, ly + 33, 10, mute, 'left', 500);
+      }
+    }
+
+    // toast
+    if (toast.t > 0) {
+      var a = clamp(toast.t * 1.5, 0, 1);
+      ctx.globalAlpha = a;
+      ctx.shadowColor = 'rgba(0,0,0,0.65)';
+      ctx.shadowBlur = 18;
+      text(toast.text, VW * 0.5, VH * 0.235, 34, '#ffffff', 'center', 800);
+      ctx.shadowBlur = 0;
+      text(toast.sub, VW * 0.5, VH * 0.235 + 31, 14, accent, 'center', 600);
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Help overlay
+  // ---------------------------------------------------------------------------
+  function drawHelp() {
+    var w = 690, h = 510, x = (VW - w) * 0.5, y = (VH - h) * 0.5;
+    var ink = '#ecf7ff', mute = 'rgba(214,232,246,0.62)', accent = '#5fe0c8';
+
+    ctx.fillStyle = 'rgba(3,7,16,0.74)';
+    ctx.fillRect(0, 0, VW, VH);
+
+    rr(x, y, w, h, 22);
+    ctx.fillStyle = 'rgba(9,19,38,0.97)';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(95,224,200,0.42)';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    text('HOW TO PLAY', x + 40, y + 44, 27, ink, 'left', 800);
+    text('Skyfall Isles  ·  a gravity-flip voxel sandbox', x + 40, y + 74, 13, mute, 'left', 500);
+
+    var rows = [
+      ['W A S D', 'walk the isometric grid'],
+      ['SPACE', 'jump'],
+      ['G', 'flip gravity and fall up onto the far isle'],
+      ['LMB / RMB', 'break the block face / place the selected block'],
+      ['1 – 5', 'loam, cloudstone, cloudwood, mistleaf, skyrock'],
+      ['WHEEL', 'zoom the camera in and out'],
+      ['R', 'restart with a new sky'],
+      ['H / ESC', 'close this help']
+    ];
+
+    var ry = y + 118;
+    for (var i = 0; i < rows.length; i++) {
+      rr(x + 40, ry - 13, 118, 26, 7);
+      ctx.fillStyle = 'rgba(95,224,200,0.13)';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(95,224,200,0.32)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      text(rows[i][0], x + 99, ry, 11, accent, 'center', 700);
+      text(rows[i][1], x + 176, ry, 13, ink, 'left', 500);
+      ry += 32;
+    }
+
+    text('The twist', x + 40, ry + 12, 12, accent, 'left', 800);
+    text('Both isles are one world, mirrored through the middle of the sky.', x + 40, ry + 34, 13, mute, 'left', 500);
+    text('Flip gravity to walk the far side and mine the deep ore that only grows there.', x + 40, ry + 54, 13, mute, 'left', 500);
+    text('Bring ' + GOAL + ' shards home. Fall off and the sky returns you, one more fall on the tally.', x + 40, ry + 74, 13, mute, 'left', 500);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Frame
+  // ---------------------------------------------------------------------------
+  function drawFrame() {
+    drawSky();
+
+    ctx.save();
+    if (shake > 0) {
+      var mag = shake * 7;
+      ctx.translate((prng() - 0.5) * mag, (prng() - 0.5) * mag);
+    }
+    drawWorld();
+    drawParticles();
+    drawPlayer();
+    drawTargetOutline();
+    ctx.restore();
+
+    if (flash > 0) {
+      ctx.fillStyle = 'rgba(160,244,232,' + (flash * 0.32).toFixed(3) + ')';
+      ctx.fillRect(0, 0, VW, VH);
+    }
+
+    drawHUD();
+    if (helpOpen) drawHelp();
+  }
+
+  var lastFrame = 0;
+  var shotFrames = 0;
+  function frame(now) {
+    var dt = (now - lastFrame) / 1000;
+    lastFrame = now;
+    if (!(dt > 0)) dt = 0.016;
+    dt = Math.min(dt, 0.05);
+
+    if (!staged && !helpOpen) {
+      step(dt);
+    } else {
+      elapsed += dt * 0.4;
+      updateCamera(dt, false);
+      updateParticles(dt * 0.4);
+      if (toast.t > -50) toast.t -= dt * 0.25;
+      if (flash > 0) flash = Math.max(0, flash - dt * 1.4);
+      if (shake > 0) shake = Math.max(0, shake - dt * 2.2);
+    }
+
+    drawFrame();
+    if (staged) {
+      shotFrames++;
+      if (shotFrames > 2) window.__shotReady = true;
+    }
+    requestAnimationFrame(frame);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Restart
+  // ---------------------------------------------------------------------------
+  function restart() {
+    seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+    generate(seed);
+    resetInventory();
+    shards = 0;
+    falls = 0;
+    selected = 0;
+    player.g = -1;
+    FLIP = false;
+    player.lastFlip = -99;
+    respawn();
+    cam.zoom = zoomTarget = 0.75;
+    updateLight();
+    updateCamera(0, true);
+    updateTarget();
+    toast = { text: 'A NEW SKY', sub: 'press G to fall upward', t: 2.6 };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Input
+  // ---------------------------------------------------------------------------
+  function onKeyDown(e) {
+    if (e.code === 'KeyH') {
+      if (!e.repeat) { helpOpen = !helpOpen; keys.clear(); }
+      e.preventDefault();
+      return;
+    }
+    if (e.code === 'Escape') { helpOpen = false; keys.clear(); return; }
+    if (helpOpen) return;
+
+    keys.add(e.code);
+    if (e.code === 'KeyG' && !e.repeat) flipGravity();
+    if (e.code === 'KeyR' && !e.repeat) restart();
+    if (e.code === 'Space') { jumpQueued = true; e.preventDefault(); }
+
+    var m = /^Digit([1-5])$/.exec(e.code);
+    if (m) selected = parseInt(m[1], 10) - 1;
+    if (e.code.indexOf('Arrow') === 0) e.preventDefault();
+  }
+
+  function onKeyUp(e) {
+    keys.delete(e.code);
+  }
+
+  function onMouseMove(e) {
+    var r = canvas.getBoundingClientRect();
+    mouse.x = (e.clientX - r.left) * (VW / Math.max(1, r.width));
+    mouse.y = (e.clientY - r.top) * (VH / Math.max(1, r.height));
+    mouse.inside = mouse.x >= 0 && mouse.y >= 0 && mouse.x <= VW && mouse.y <= VH;
+  }
+
+  function onMouseDown(e) {
+    onMouseMove(e);
+    if (helpOpen) return;
+    updateTarget();
+    if (e.button === 0) {
+      mouse.held = true;
+      if (target) { mineAt(target); lastMine = elapsed; }
+    } else if (e.button === 2) {
+      mouse.rightHeld = true;
+      if (target) { placeAt(target); lastPlace = elapsed; }
+    }
+    e.preventDefault();
+  }
+
+  function onMouseUp(e) {
+    if (e.button === 0) mouse.held = false;
+    if (e.button === 2) mouse.rightHeld = false;
+  }
+
+  function bindInput() {
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', function () {
+      keys.clear(); mouse.held = false; mouse.rightHeld = false;
+    });
+
+    canvas.addEventListener('mousemove', onMouseMove);
+    canvas.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('mouseup', onMouseUp);
+    canvas.addEventListener('mouseleave', function () { mouse.inside = false; });
+    canvas.addEventListener('contextmenu', function (e) { e.preventDefault(); });
+    canvas.addEventListener('wheel', function (e) {
+      e.preventDefault();
+      zoomTarget = clamp(zoomTarget * Math.exp(-e.deltaY * 0.0012), 0.42, 2.2);
+    }, { passive: false });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Screenshot staging: ?shot=wide|flip|mine|hud
+  // ---------------------------------------------------------------------------
+  function stageShot(name) {
+    generate(7);
+    resetInventory();
+    player.g = -1;
+    FLIP = false;
+    staged = true;
+    zoomTarget = 0.75;
+
+    var sp = findSpawn();
+    player.x = sp.x + 0.5;
+    player.y = sp.y + 0.5;
+    player.z = sp.h + 0.05;
+    player.vx = player.vy = player.vz = 0;
+    player.onGround = true;
+
+    if (name === 'wide') {
+      shards = 4;
+      dayT = 0.40;
+
+      // a crater the explorer dug, and placed blocks above it
+      for (var dx = -2; dx <= 2; dx++) {
+        for (var dy = -2; dy <= 2; dy++) {
+          if (dx * dx + dy * dy > 4) continue;
+          var hx = sp.x + 4 + dx, hy = sp.y + 3 + dy;
+          var hh = hmap[hy * SX + hx];
+          if (!hh) continue;
+          put(hx, hy, hh - 1, AIR);
+          put(hx, hy, hh - 2, AIR);
+        }
+      }
+
+      var tx = sp.x + 3, ty = sp.y - 3;
+      var th = hmap[ty * SX + tx];
+      if (th) {
+        put(tx, ty, th, CLOUDSTONE);
+        put(tx, ty, th + 1, CLOUDSTONE);
+        put(tx, ty, th + 2, CLOUDWOOD);
+        put(tx + 1, ty, th, CLOUDSTONE);
+        put(tx, ty + 1, th, CLOUDSTONE);
+      }
+
+      // a camp hanging from the mirrored isle
+      var ux = sp.x - 4, uy = sp.y + 4;
+      var uh = hmap[uy * SX + ux];
+      if (uh) {
+        var base = MIRROR - (uh - 1);
+        for (var a = -1; a <= 1; a++) {
+          for (var b2 = -1; b2 <= 1; b2++) {
+            put(ux + a, uy + b2, base - 1, (a + b2) % 2 ? CLOUDSTONE : SKYROCK);
+          }
+        }
+        put(ux, uy, base - 2, SUNORE);
+        put(ux + 1, uy, base - 2, DEEPORE);
+      }
+
+      updateLight();
+      zoomTarget = 0.60;
+      cam.zoom = 0.60;
+      cam.x = 24.5; cam.y = 24.5; cam.z = 15.2;
+      cam.tx = cam.x; cam.ty = cam.y; cam.tz = cam.z;
+      updateCamera(0, true);
+      toast = { text: 'TWO ISLES, ONE SKY', sub: 'press G to fall up onto the far side', t: 6 };
+      return;
+    }
+
+    if (name === 'flip') {
+      shards = 3;
+      dayT = 0.42;
+      FLIP = true;
+      player.g = 1;
+      player.x = 24.5;
+      player.y = 24.5;
+      player.z = 12.6;
+      player.vz = 5.5;
+      player.vx = 0.8;
+      player.onGround = false;
+      player.speed = 4;
+      player.walk = 2.2;
+
+      // the placed blocks that carried the explorer up
+      for (var k = 0; k < 5; k++) {
+        put(23 + (k % 2), 25 - k, 10 + k, k === 4 ? CLOUDWOOD : CLOUDSTONE);
+      }
+
+      var fh = hmap[24 * SX + 25];
+      if (fh) {
+        var fbase = MIRROR - (fh - 1);
+        put(24, 25, fbase - 1, SUNORE);
+        put(23, 26, fbase - 1, DEEPORE);
+      }
+
+      spawnBurst(player.x, player.y, player.z + PH * 0.5, 26);
+      updateLight();
+      flash = 0.45;
+      zoomTarget = 0.74;
+      cam.zoom = 0.74;
+      cam.x = 24.5; cam.y = 24.5; cam.z = 15.9;
+      cam.tx = cam.x; cam.ty = cam.y; cam.tz = cam.z;
+      updateCamera(0, true);
+      toast = { text: 'GRAVITY FLIPPED', sub: 'the sky is your floor now', t: 6 };
+      return;
+    }
+
+    if (name === 'mine') {
+      shards = 6;
+      dayT = 0.35;
+      selected = 1;
+
+      var mx0 = sp.x + 2, my0 = sp.y + 2;
+      for (var qx = -2; qx <= 2; qx++) {
+        for (var qy = -2; qy <= 2; qy++) {
+          if (qx * qx + qy * qy > 5) continue;
+          var qh = hmap[(my0 + qy) * SX + mx0 + qx];
+          if (!qh) continue;
+          put(mx0 + qx, my0 + qy, qh - 1, AIR);
+          put(mx0 + qx, my0 + qy, qh - 2, AIR);
+          if (qx === 0 && qy === 0) put(mx0, my0, qh - 3, SUNORE);
+        }
+      }
+
+      var wx = sp.x - 2, wy = sp.y + 1;
+      var wh = hmap[wy * SX + wx];
+      if (wh) {
+        put(wx, wy, wh, CLOUDSTONE);
+        put(wx - 1, wy, wh, CLOUDSTONE);
+        put(wx, wy, wh + 1, CLOUDWOOD);
+        put(wx + 1, wy + 1, wh, CLOUDSTONE);
+      }
+
+      player.face = 1;
+      forcedTarget = { x: mx0, y: my0, z: hmap[my0 * SX + mx0] - 3, face: 0 };
+      updateLight();
+      zoomTarget = 1.45;
+      cam.zoom = 1.45;
+      cam.x = player.x; cam.y = player.y; cam.z = viewZ(player.z + PH * 0.45);
+      cam.tx = cam.x; cam.ty = cam.y; cam.tz = cam.z;
+      updateCamera(0, true);
+      updateTarget();
+      toast = { text: 'SUNORE SHARD', sub: '6 of ' + GOAL + ' recovered', t: 6 };
+      return;
+    }
+
+    // hud
+    shards = 8;
+    falls = 1;
+    dayT = 0.63;
+    selected = 3;
+    FLIP = true;
+    player.g = 1;
+    var hh2 = hmap[sp.y * SX + sp.x] || 6;
+    player.z = MIRROR - (hh2 - 1) - PH - 0.05;
+    player.onGround = true;
+    player.face = -1;
+
+    var px2 = sp.x - 1, py2 = sp.y;
+    var pbase = MIRROR - (hh2 - 1);
+    put(px2, py2, pbase - 1, CLOUDSTONE);
+    put(px2 + 1, py2, pbase - 1, CLOUDSTONE);
+    put(px2, py2 + 1, pbase - 1, CLOUDWOOD);
+    put(px2 - 1, py2, pbase - 2, DEEPORE);
+
+    updateLight();
+    zoomTarget = 0.92;
+    cam.zoom = 0.92;
+    cam.x = player.x - 2;
+    cam.y = player.y + 1;
+    cam.z = viewZ(player.z + PH * 0.45);
+    cam.tx = cam.x; cam.ty = cam.y; cam.tz = cam.z;
+    updateCamera(0, true);
+    toast = { text: 'DEEPORE SHARD', sub: '8 of ' + GOAL + ' recovered', t: 6 };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Boot
+  // ---------------------------------------------------------------------------
+  function boot() {
+    buildPalette();
+    buildStars();
+    updateLight();
+
+    var params = new URLSearchParams(location.search);
+    shotName = params.get('shot');
+    var qSeed = parseInt(params.get('seed'), 10);
+    if (!isNaN(qSeed)) seed = qSeed;
+
+    generate(seed);
+    resetInventory();
+    respawn();
+
+    cam.x = cam.tx = player.x;
+    cam.y = cam.ty = player.y;
+    cam.z = cam.tz = viewZ(player.z + PH * 0.45);
+    cam.zoom = zoomTarget;
+
+    if (shotName) {
+      stageShot(shotName);
+    } else {
+      toast = { text: 'SKYFALL ISLES', sub: 'press H for controls · G flips gravity', t: 5 };
+    }
+
+    bindInput();
+    lastFrame = performance.now();
+    requestAnimationFrame(frame);
+  }
+
+  boot();
+})();
+</script>
+</body>
+</html>
