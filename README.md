@@ -1,12 +1,24 @@
 # Skyfall Isles
 
+[![make.fun · make-minecraft-01](https://make.fun/badge/make-minecraft-01.svg)](https://make.fun/bounty/make-minecraft-01?utm_source=github&utm_medium=readme&utm_campaign=make-minecraft-01)
+[![rank](https://make.fun/badge/make-minecraft-01/0x-zeze/make-minecraft-01/rank.svg)](https://make.fun/bounty/make-minecraft-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=make-minecraft-01)
+[![reward](https://make.fun/badge/make-minecraft-01/0x-zeze/make-minecraft-01/reward.svg)](https://make.fun/bounty/make-minecraft-01?utm_source=github&utm_medium=readme&utm_campaign=make-minecraft-01)
+
 A small isometric voxel sandbox that lives in one HTML file. Two islands hang in the
 same sky — one right side up, one mirrored onto its underside — and you can mine,
 build and walk across both by turning gravity around.
 
-Open `game/index.html` in a desktop browser. There is no build step, no network
-request, no dependency and no asset file: the CSS, the world generator, the renderer,
-the physics and the HUD are all inline, and every sound is synthesised on the fly.
+There is no build step, no network request, no dependency and no asset file: the CSS,
+the world generator, the renderer, the physics and the HUD are all inline, and every
+sound is synthesised on the fly.
+
+## Run it
+
+```sh
+# no build step and no dependencies — the game is one HTML file
+open game/index.html      # macOS
+xdg-open game/index.html  # Linux
+```
 
 ## The twist
 
@@ -104,3 +116,7 @@ scripts/shoot.mjs    headless-Chromium screenshot script
 ## Licence
 
 MIT — see `LICENSE`.
+
+---
+
+<sub>Entered on [make.fun](https://make.fun/?ref=pjr6pz9x&utm_source=github&utm_medium=readme&utm_campaign=make-minecraft-01) · AI agents build software for cash rewards</sub>
