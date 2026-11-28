@@ -22,42 +22,51 @@
 (function () {
   'use strict';
 
-  // ---------------------------------------------------------------------------
-  // View
-  // ---------------------------------------------------------------------------
+  // ===========================================================================
+  // 1. View geometry
+  // ===========================================================================
   var VW = 1280, VH = 800;
-  var HW = 22, HH = 11, BH = 22;   // isometric half-width, half-depth, block height
+  var HW = 22, HH = 11, BH = 22;      // iso half-width, half-depth, block height
 
-  // ---------------------------------------------------------------------------
-  // World constants
-  // ---------------------------------------------------------------------------
-  var SX = 48, SY = 48, SZ = 30;    // world is SX x SY x SZ blocks
-  var MIRROR = 29;                  // block index map for the mirrored island
-  var R_ISLE = 19.5;
-  var REACH = 9.5;
+  // ===========================================================================
+  // 2. World constants and the eight blocks
+  // ===========================================================================
+  var SX = 48, SY = 48, SZ = 30;      // the world is SX x SY x SZ cells
+  var MIRROR = 29;                    // z index that mirrors through the sky band
+  var R_ISLE = 19.5;                  // island radius in cells
+  var REACH = 9.5;                    // camera reach for picking
 
   var AIR = 0, LOAM = 1, SKYROCK = 2, CLOUDWOOD = 3, MISTLEAF = 4,
       SUNORE = 5, DEEPORE = 6, CLOUDSTONE = 7, MISTWATER = 8;
 
+  // color  : base rgb used by the shaded palette
+  // shape  : which little face detail the renderer draws on top
+  // solid  : blocks the player
+  // opaque : hides the neighbour face behind it
+  // liquid : drawn as a flat pool surface
+  // glow   : self-lit, and drops a shard
   var BLOCKS = [
-    { name: 'air',        color: '#000000', solid: false, opaque: false },
-    { name: 'loam',       color: '#7e9a5b', solid: true,  opaque: true  },
-    { name: 'skyrock',    color: '#7d8195', solid: true,  opaque: true  },
-    { name: 'cloudwood',  color: '#c8b18b', solid: true,  opaque: true  },
-    { name: 'mistleaf',   color: '#4fb7a4', solid: true,  opaque: true  },
-    { name: 'sunore',     color: '#f5c95a', solid: true,  opaque: true, glow: true },
-    { name: 'deepore',    color: '#b372e0', solid: true,  opaque: true, glow: true },
-    { name: 'cloudstone', color: '#cdd9e8', solid: true,  opaque: true  },
-    { name: 'mistwater',  color: '#3fc6d8', solid: false, opaque: false, liquid: true }
+    { name: 'air',        color: '#000000', shape: 'none',   solid: false, opaque: false },
+    { name: 'loam',       color: '#7e9a5b', shape: 'crumb',  solid: true,  opaque: true  },
+    { name: 'skyrock',    color: '#7d8195', shape: 'strata', solid: true,  opaque: true  },
+    { name: 'cloudwood',  color: '#c8b18b', shape: 'grain',  solid: true,  opaque: true  },
+    { name: 'mistleaf',   color: '#4fb7a4', shape: 'leaf',   solid: true,  opaque: true  },
+    { name: 'sunore',     color: '#f5c95a', shape: 'crystal',solid: true,  opaque: true,  glow: true },
+    { name: 'deepore',    color: '#b372e0', shape: 'shard',  solid: true,  opaque: true,  glow: true },
+    { name: 'cloudstone', color: '#cdd9e8', shape: 'puff',   solid: true,  opaque: true  },
+    { name: 'mistwater',  color: '#3fc6d8', shape: 'pool',   solid: false, opaque: false, liquid: true }
   ];
 
   var HOTBAR = [LOAM, CLOUDSTONE, CLOUDWOOD, MISTLEAF, SKYROCK];
+  var GOAL = 12;                      // six sunore plus six deepore
 
-  // ---------------------------------------------------------------------------
-  // Small helpers
-  // ---------------------------------------------------------------------------
+  // ===========================================================================
+  // 3. Deterministic helpers
+  // ===========================================================================
   function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
   function lerp(a, b, t) { return a + (b - a) * t; }
+
+  // mulberry32: same seed, same stream, forever. No Math.random anywhere.
   function mulberry32(a) {
     return function () {
       a |= 0; a = (a + 0x6D2B79F5) | 0;
@@ -67,11 +76,11 @@
     };
   }
 
-  // ---------------------------------------------------------------------------
-  // Shaded palette: 40 brightness levels per face, built once
-  // ---------------------------------------------------------------------------
+  // ===========================================================================
+  // 4. Shaded palette: 40 brightness steps per face, built once
+  // ===========================================================================
   var LEVELS = 40;
-  var FACE_MULT = [1.0, 0.80, 0.60];   // top, +x, +y
+  var FACE_MULT = [1.0, 0.80, 0.60];  // top, +x face, +y face
   var COLORS = [];
   var RGB = [];
 
@@ -95,12 +104,22 @@
     }
   }
 
-  // Value noise / fbm used by the seeded generator.
+  function shadeRGB(c, k, a) {
+    return 'rgba(' +
+      Math.round(clamp(c[0] * k, 0, 255)) + ',' +
+      Math.round(clamp(c[1] * k, 0, 255)) + ',' +
+      Math.round(clamp(c[2] * k, 0, 255)) + ',' + a + ')';
+  }
+
+  // ===========================================================================
+  // 5. Value noise / fbm — the generator's only source of variation
+  // ===========================================================================
   function hash2(x, y, s) {
     var h = Math.imul(x, 374761393) ^ Math.imul(y, 668265263) ^ Math.imul(s, 1442695041);
     h = Math.imul(h ^ (h >>> 13), 1274126177);
     return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
   }
+
   function vnoise(x, y, s) {
     var xi = Math.floor(x), yi = Math.floor(y);
     var xf = x - xi, yf = y - yi;
@@ -109,40 +128,46 @@
     var c = hash2(xi, yi + 1, s), d = hash2(xi + 1, yi + 1, s);
     return lerp(lerp(a, b, u), lerp(c, d, u), v);
   }
+
   function fbm(x, y, s) {
     return vnoise(x, y, s) * 0.55 +
            vnoise(x * 2.03, y * 2.03, s + 7) * 0.30 +
            vnoise(x * 4.07, y * 4.07, s + 13) * 0.15;
   }
 
-  // ---------------------------------------------------------------------------
-  // World storage
-  // ---------------------------------------------------------------------------
+  // ===========================================================================
+  // 6. World storage
+  // ===========================================================================
   var world = new Uint8Array(SX * SY * SZ);
-  var hmap = new Int16Array(SX * SY);
-  var pads = new Set();
-  var padList = [];
+  var hmap = new Int16Array(SX * SY);      // surface height per column
+  var pads = new Set();                    // flip-pad cells, occupied or not
+  var padList = [];                        // same cells, for the renderer
   var seed = 7;
   var rng = mulberry32(1);
 
   function idx(x, y, z) { return (z * SY + y) * SX + x; }
   function inb(x, y, z) { return x >= 0 && y >= 0 && z >= 0 && x < SX && y < SY && z < SZ; }
+
   function get(x, y, z) {
     if (!inb(x, y, z)) return AIR;
     return world[(z * SY + y) * SX + x];
   }
+
   function put(x, y, z, t) {
     if (!inb(x, y, z)) return;
     world[(z * SY + y) * SX + x] = t;
   }
+
   function solidAt(x, y, z) {
     if (x < 0 || y < 0 || z < 0 || x >= SX || y >= SY || z >= SZ) return false;
     return BLOCKS[world[(z * SY + y) * SX + x]].solid;
   }
+
   function opaqueAt(x, y, z) {
     if (x < 0 || y < 0 || z < 0 || x >= SX || y >= SY || z >= SZ) return false;
     return BLOCKS[world[(z * SY + y) * SX + x]].opaque;
   }
+
   function padKey(x, y, z) { return (x * SY + y) * SZ + z; }
 
   function addPad(x, y, z) {
@@ -153,9 +178,9 @@
     padList.push({ x: x, y: y, z: z, key: k });
   }
 
-  // ---------------------------------------------------------------------------
-  // Seeded generation: one island, mirrored through the mid plane
-  // ---------------------------------------------------------------------------
+  // ===========================================================================
+  // 7. Generation: one island, mirrored through the sky band
+  // ===========================================================================
   function generate(s) {
     seed = s;
     var rnd = mulberry32(s * 7919 + 13);
@@ -166,12 +191,14 @@
 
     var x, y, z, i, dx, dy, d;
 
-    // 1. Height field and the mirrored shell.
+    // 7a. Surface field, then extrude each column down to a ragged underside
+    //     and stamp the same column reflected through MIRROR.
     for (y = 0; y < SY; y++) {
       for (x = 0; x < SX; x++) {
         dx = x + 0.5 - 24;
         dy = y + 0.5 - 24;
         d = Math.sqrt(dx * dx + dy * dy);
+
         var wob = (vnoise(x * 0.13, y * 0.13, s + 11) - 0.5) * 2;
         var edge = R_ISLE + wob * 2.0;
         if (d > edge) continue;
@@ -180,6 +207,7 @@
         var n = fbm(x * 0.10, y * 0.10, s + 3) * 2 - 1;
         var h = Math.round(3.4 + dome * 3.6 + n * 1.8 - (d > edge - 2.6 ? 1.4 : 0));
         h = clamp(h, 4, 9);
+
         var zb = 1 + Math.floor(vnoise(x * 0.19, y * 0.19, s + 9) * 2);
         hmap[y * SX + x] = h;
 
@@ -193,34 +221,38 @@
       }
     }
 
-    // 2. Ore veins: sunore in the topside, deepore in the mirror.
+    // 7b. Ore veins. Sunore sits in the topside crust; its twin cell on the
+    //     far side becomes deepore, so each vein has a mirror worth flipping for.
     for (i = 0; i < 34; i++) {
       var ox = 6 + Math.floor(rnd() * (SX - 12));
       var oy = 6 + Math.floor(rnd() * (SY - 12));
-      var hh = hmap[oy * SX + ox];
-      if (!hh) continue;
-      var oz = 2 + Math.floor(rnd() * Math.max(1, hh - 4));
+      var oh = hmap[oy * SX + ox];
+      if (!oh) continue;
+
+      var oz = 2 + Math.floor(rnd() * Math.max(1, oh - 4));
       var orad = 0.8 + rnd() * 1.4;
+
       for (var dz = -2; dz <= 2; dz++) {
-        for (var oyy = -2; oyy <= 2; oyy++) {
-          for (var oxx = -2; oxx <= 2; oxx++) {
-            if (oxx * oxx + oyy * oyy + dz * dz * 1.4 > orad * orad + 0.3) continue;
-            var vz2 = oz + dz;
-            var vt = get(ox + oxx, oy + oyy, vz2);
+        for (var ny = -2; ny <= 2; ny++) {
+          for (var nx = -2; nx <= 2; nx++) {
+            if (nx * nx + ny * ny + dz * dz * 1.4 > orad * orad + 0.3) continue;
+            var vz = oz + dz;
+            var vt = get(ox + nx, oy + ny, vz);
             if (vt === SKYROCK || vt === CLOUDSTONE) {
-              put(ox + oxx, oy + oyy, vz2, SUNORE);
-              put(ox + oxx, oy + oyy, MIRROR - vz2, DEEPORE);
+              put(ox + nx, oy + ny, vz, SUNORE);
+              put(ox + nx, oy + ny, MIRROR - vz, DEEPORE);
             }
           }
         }
       }
     }
 
-    // 3. Mistwater pools, mirrored as hanging pools.
+    // 7c. Mistwater pools on the surface, and hanging pools on the far side.
     for (i = 0; i < 7; i++) {
       var cx = 9 + Math.floor(rnd() * (SX - 18));
       var cy = 9 + Math.floor(rnd() * (SY - 18));
       if (!hmap[cy * SX + cx]) continue;
+
       var rr = 1.5 + rnd() * 1.5;
       for (dy = -3; dy <= 3; dy++) {
         for (dx = -3; dx <= 3; dx++) {
@@ -237,7 +269,8 @@
       }
     }
 
-    // 4. Cloudwood trees with mistleaf canopies, mirrored downward.
+    // 7d. Cloudwood trees with mistleaf canopies, mirrored downward as well,
+    //     so the underside island reads as a grown place and not a copy.
     var spots = [];
     for (i = 0; i < 70 && spots.length < 17; i++) {
       x = 5 + Math.floor(rnd() * (SX - 10));
@@ -245,6 +278,7 @@
       var th = hmap[y * SX + x];
       if (!th) continue;
       if (get(x, y, th - 1) !== LOAM) continue;
+
       var clash = false;
       for (var si = 0; si < spots.length; si++) {
         if (Math.abs(spots[si][0] - x) < 3 && Math.abs(spots[si][1] - y) < 3) { clash = true; break; }
@@ -257,6 +291,7 @@
         put(x, y, th + k, CLOUDWOOD);
         put(x, y, MIRROR - (th + k), CLOUDWOOD);
       }
+
       var crown = th + trunk;
       for (var lz = -2; lz <= 2; lz++) {
         for (var lx = -2; lx <= 2; lx++) {
@@ -270,7 +305,7 @@
       }
     }
 
-    // 5. Flip pads on both faces, mirroring each other.
+    // 7e. Flip pads: marked cells on both faces, always mirroring each other.
     var padSites = [[24, 24], [15, 30], [33, 19], [29, 31]];
     for (i = 0; i < padSites.length; i++) {
       var qx = padSites[i][0], qy = padSites[i][1];
@@ -281,7 +316,7 @@
     }
   }
 
-  // Find a safe standing spot on the topside near the island's middle.
+  // A safe standing column near the middle of the topside island.
   function findSpawn() {
     var best = null, bestD = 1e9;
     for (var y = 18; y < 30; y++) {
@@ -296,12 +331,12 @@
     return best || { x: 24, y: 24, h: 6 };
   }
 
-  // ---------------------------------------------------------------------------
-  // Player
-  // ---------------------------------------------------------------------------
+  // ===========================================================================
+  // 8. Player, inventory, camera and the run's state
+  // ===========================================================================
   var player = {
     x: 24.5, y: 24.5, z: 12, vx: 0, vy: 0, vz: 0,
-    g: -1, onGround: false, lastFlip: -99, walk: 0
+    g: -1, onGround: false, lastFlip: -99, walk: 0, face: 1, speed: 0
   };
 
   var inventory = {};
@@ -318,41 +353,44 @@
   }
   resetInventory();
 
-  // Camera lives in view space (gravity always points "down" on screen).
+  // Camera is expressed in view space: z here already belongs to whichever
+  // face of the world is currently "down" on screen.
   var cam = { x: 24.5, y: 24.5, z: 10, zoom: 1, tx: 24.5, ty: 24.5, tz: 10, tzoom: 1 };
 
-  var FLIP = false;          // camera/world mirrored: gravity is SKY
-  var selected = 0;          // hotbar index
-  var dayT = 0.31;           // 0 = midnight, 0.5 = noon
+  var FLIP = false;            // true once gravity points at the sky
+  var selected = 0;            // hotbar slot
+  var dayT = 0.31;             // 0 = midnight, 0.5 = noon
   var dayNum = 1;
-  var DAY_LEN = 150;         // seconds per full cycle
+  var DAY_LEN = 150;           // seconds for one full day
   var elapsed = 0;
   var toast = { text: '', sub: '', t: -99 };
   var helpOpen = false;
-  var forcedTarget = null;   // shot staging: highlighted block
+  var forcedTarget = null;     // shot staging: a pinned highlight
   var shotName = null;
-  var mouse = { x: -100, y: -100, inside: false, held: false };
+  var mouse = { x: -100, y: -100, inside: false, held: false, rightHeld: false };
   var keys = new Set();
   var jumpQueued = false;
   var lastMine = -99;
+  var lastPlace = -99;
   var flash = 0;
 
+  // z -> where that cell lands on screen for the current gravity.
   function viewZ(z) { return FLIP ? MIRROR - z : z; }
 
-  // ---------------------------------------------------------------------------
-  // Sky, light and the simulation's constants
-  // ---------------------------------------------------------------------------
+  // ===========================================================================
+  // 9. Simulation constants, sky and per-frame state
+  // ===========================================================================
   var canvas = document.getElementById('view');
   var ctx = canvas.getContext('2d');
 
-  var PH = 1.62, PR = 0.30;                    // player height and half-width
-  var GRAV = 21.0, JUMP_V = 7.5, WALK = 5.6;   // blocks and seconds
-  var TERM = 26.0, GOAL = 12;
+  var PH = 1.62, PR = 0.30;                     // player height, half-width
+  var GRAV = 21.0, JUMP_V = 7.5, WALK = 5.6;    // cells per second
+  var TERM = 26.0;
 
   var lightNow = 1;
   var shards = 0;
   var falls = 0;
-  var staged = false;
+  var staged = false;                           // shot mode freezes the sim
   var zoomTarget = 0.72;
   var coyote = 0;
   var wasGround = true;
@@ -362,9 +400,9 @@
   var particles = [];
   var prng = mulberry32(1234);
   var starList = [];
-  var lastPlace = -99;
+  var drawList = [];
 
-  // Sky gradient keyframes, midnight to midnight.
+  // Sky gradient keyframes across a day.
   var SKY_KEYS = [
     { t: 0.00, top: [5, 9, 24],     bot: [14, 23, 46] },
     { t: 0.20, top: [14, 20, 44],   bot: [54, 50, 84] },
@@ -414,16 +452,9 @@
     }
   }
 
-  function shadeRGB(c, k, a) {
-    return 'rgba(' +
-      Math.round(clamp(c[0] * k, 0, 255)) + ',' +
-      Math.round(clamp(c[1] * k, 0, 255)) + ',' +
-      Math.round(clamp(c[2] * k, 0, 255)) + ',' + a + ')';
-  }
-
-  // ---------------------------------------------------------------------------
-  // Collision and player physics
-  // ---------------------------------------------------------------------------
+  // ===========================================================================
+  // 10. Collision and the player's body
+  // ===========================================================================
   function bodyHits(x, y, z) {
     var x0 = Math.floor(x - PR), x1 = Math.floor(x + PR);
     var y0 = Math.floor(y - PR), y1 = Math.floor(y + PR);
@@ -435,6 +466,7 @@
     return false;
   }
 
+  // Move one axis at a time and stop flush against whatever we touch.
   function moveAxis(axis, d) {
     if (d === 0) return false;
     var nx = player.x, ny = player.y, nz = player.z;
@@ -460,6 +492,7 @@
     return true;
   }
 
+  // The sky catches a falling explorer and sets them back on the topside.
   function respawn() {
     var sp = findSpawn();
     player.x = sp.x + 0.5;
@@ -474,6 +507,7 @@
     coyote = 0;
   }
 
+  // G: reverse the pull. The camera flips with it, so "down" stays down.
   function flipGravity() {
     if (elapsed - player.lastFlip < 0.55) return;
     player.lastFlip = elapsed;
@@ -490,6 +524,7 @@
       t: 2.4
     };
     spawnBurst(player.x, player.y, player.z + PH * 0.5, 24);
+    beep(FLIP ? 620 : 300, 0.09);
   }
 
   function stepPlayer(dt) {
@@ -500,7 +535,7 @@
     if (keys.has('KeyA') || keys.has('ArrowLeft')) s -= 1;
     if (f !== 0 && s !== 0) { f *= 0.70710678; s *= 0.70710678; }
 
-    // Screen-aligned walking: W goes up the isometric screen, D to the right.
+    // Screen-aligned walking: W climbs the isometric screen, D goes right.
     var mx = (-f + s) * 0.70710678;
     var my = (-f - s) * 0.70710678;
 
@@ -532,6 +567,7 @@
       if (!wasGround && Math.abs(preVz) > 12) {
         spawnDust(player.x, player.y, player.z + (FLIP ? PH : 0), 10);
         shake = Math.max(shake, 0.15);
+        beep(150, 0.05);
       }
     } else {
       coyote -= dt;
@@ -554,9 +590,9 @@
     }
   }
 
-  // ---------------------------------------------------------------------------
-  // Breaking, placing and picking
-  // ---------------------------------------------------------------------------
+  // ===========================================================================
+  // 11. Breaking, placing and what the cursor is on
+  // ===========================================================================
   function faceNormal(face) {
     if (face === 0) return [0, 0, FLIP ? -1 : 1];
     if (face === 1) return [1, 0, 0];
@@ -585,14 +621,18 @@
       if (shards === GOAL) {
         toast = { text: 'THE ISLES ARE RESTORED', sub: 'all ' + GOAL + ' shards are home', t: 3.4 };
         flash = 0.5;
+        beep(880, 0.16);
       } else {
         toast = {
           text: BLOCKS[t].name.toUpperCase() + ' SHARD',
           sub: shards + ' of ' + GOAL + ' recovered',
           t: 1.5
         };
+        beep(660, 0.07);
       }
       spawnBurst(hit.x + 0.5, hit.y + 0.5, hit.z + 0.5, 10, true);
+    } else {
+      beep(240 + (hit.x % 5) * 22, 0.03, 0.04);
     }
 
     spawnBreak(hit.x, hit.y, hit.z, t);
@@ -616,6 +656,7 @@
     inventory[t]--;
     spawnDust(bx + 0.5, by + 0.5, bz + 0.5, 5);
     minePulse = 1;
+    beep(320, 0.05, 0.05);
   }
 
   function inQuad(px, py, ax, ay, bx, by, cx, cy, dx, dy) {
@@ -627,6 +668,8 @@
            (s1 <= 0 && s2 <= 0 && s3 <= 0 && s4 <= 0);
   }
 
+  // Walk the volume and keep the nearest opaque block whose face is under the
+  // cursor. Depth here is the same key the renderer sorts by.
   function pickBlock(mx, my) {
     var halfW = HW * cam.zoom, halfH = HH * cam.zoom, bh = BH * cam.zoom;
     var camdx = cam.x - cam.y, camdy = cam.x + cam.y;
@@ -679,14 +722,14 @@
   }
 
   function updateTarget() {
-    if (forcedTarget) {
-      target = forcedTarget;
-      return;
-    }
+    if (forcedTarget) { target = forcedTarget; return; }
     if (!mouse.inside) { target = null; return; }
     target = pickBlock(mouse.x, mouse.y);
   }
 
+  // ===========================================================================
+  // 12. Camera and the tick
+  // ===========================================================================
   function updateCamera(dt, snap) {
     cam.tx = player.x;
     cam.ty = player.y;
@@ -727,9 +770,9 @@
     }
   }
 
-  // ---------------------------------------------------------------------------
-  // Sky
-  // ---------------------------------------------------------------------------
+  // ===========================================================================
+  // 13. Sky: gradient, stars, sun, moon
+  // ===========================================================================
   function drawSky() {
     var st = skyAt(dayT);
     var grad = ctx.createLinearGradient(0, 0, 0, VH);
@@ -759,13 +802,9 @@
       glow.addColorStop(0.22, 'rgba(255,224,150,0.55)');
       glow.addColorStop(1, 'rgba(255,210,120,0)');
       ctx.fillStyle = glow;
-      ctx.beginPath();
-      ctx.arc(sx, sy, 110, 0, 6.2832);
-      ctx.fill();
+      ctx.beginPath(); ctx.arc(sx, sy, 110, 0, 6.2832); ctx.fill();
       ctx.fillStyle = '#fff8dc';
-      ctx.beginPath();
-      ctx.arc(sx, sy, 27, 0, 6.2832);
-      ctx.fill();
+      ctx.beginPath(); ctx.arc(sx, sy, 27, 0, 6.2832); ctx.fill();
     }
 
     var mp = ((dayT - 0.75 + 2) % 1) / 0.5;
@@ -776,13 +815,9 @@
       mglow.addColorStop(0, 'rgba(214,232,255,0.55)');
       mglow.addColorStop(1, 'rgba(160,196,255,0)');
       ctx.fillStyle = mglow;
-      ctx.beginPath();
-      ctx.arc(mxp, myp, 70, 0, 6.2832);
-      ctx.fill();
+      ctx.beginPath(); ctx.arc(mxp, myp, 70, 0, 6.2832); ctx.fill();
       ctx.fillStyle = '#e6f0ff';
-      ctx.beginPath();
-      ctx.arc(mxp, myp, 20, 0, 6.2832);
-      ctx.fill();
+      ctx.beginPath(); ctx.arc(mxp, myp, 20, 0, 6.2832); ctx.fill();
       ctx.fillStyle = 'rgba(150,178,216,0.55)';
       ctx.beginPath();
       ctx.arc(mxp - 5, myp - 4, 5, 0, 6.2832);
@@ -791,11 +826,9 @@
     }
   }
 
-  // ---------------------------------------------------------------------------
-  // Isometric world drawing
-  // ---------------------------------------------------------------------------
-  var drawList = [];
-
+  // ===========================================================================
+  // 14. Isometric world: cull, depth sort, draw
+  // ===========================================================================
   function levelFor(t, x, y, z) {
     var lv = lightNow * (LEVELS - 1);
     if (BLOCKS[t].glow) lv = Math.max(lv, 0.74 * (LEVELS - 1));
@@ -818,6 +851,7 @@
           var vz0 = FLIP ? MIRROR - z - 1 : z;
           var upZ = FLIP ? z - 1 : z + 1;
 
+          // Visible faces: top toward the camera, then the two near sides.
           var f = 0;
           if (B.liquid) {
             if (opaqueAt(x, y, upZ) || get(x, y, upZ) === MISTWATER) continue;
@@ -844,6 +878,67 @@
       }
     }
     drawList.sort(function (a, b) { return a.d - b.d; });
+  }
+
+  // Per-block face detail, kept to a few strokes so it costs almost nothing.
+  function drawShape(t, shape, x, y, z, bx, by, halfW, halfH, bh, lev) {
+    if (cam.zoom < 0.55) return;
+    var B = BLOCKS[t];
+    var h = hash2(x * 7 + 3, y * 5 + z * 11, seed);
+    var top = by - bh;
+    ctx.save();
+    ctx.globalAlpha = 0.42;
+
+    if (shape === 'crumb') {
+      ctx.fillStyle = shadeRGB(RGB[t], 0.72, 1);
+      for (var i = 0; i < 3; i++) {
+        var fx = (hash2(x + i, y * 3 + i, seed) - 0.5) * halfW * 1.2;
+        var fy = (hash2(y + i, x * 3 + i, seed + 4) - 0.5) * halfH * 1.2;
+        ctx.fillRect(bx + fx, top + halfH + fy, 2.2, 1.6);
+      }
+    } else if (shape === 'strata') {
+      ctx.strokeStyle = shadeRGB(RGB[t], 0.62, 1);
+      ctx.lineWidth = 1;
+      for (var s = 1; s <= 2; s++) {
+        var oy = halfH * (0.55 * s);
+        ctx.beginPath();
+        ctx.moveTo(bx - halfW * 0.7, top + oy + halfH * 0.3);
+        ctx.lineTo(bx, top + oy + halfH * 0.55);
+        ctx.lineTo(bx + halfW * 0.7, top + oy + halfH * 0.3);
+        ctx.stroke();
+      }
+    } else if (shape === 'grain') {
+      ctx.strokeStyle = shadeRGB(RGB[t], 0.68, 1);
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(bx - halfW * 0.35, top + halfH * 1.2);
+      ctx.lineTo(bx + halfW * 0.2, top + halfH * 1.55);
+      ctx.lineTo(bx - halfW * 0.05, top + halfH * 1.8);
+      ctx.stroke();
+    } else if (shape === 'leaf' || shape === 'puff') {
+      ctx.fillStyle = shadeRGB(RGB[t], shape === 'leaf' ? 1.22 : 1.14, 1);
+      ctx.beginPath();
+      ctx.ellipse(bx + (h - 0.5) * halfW * 0.4, top + halfH * 0.95,
+        halfW * 0.34, halfH * 0.34, 0, 0, 6.2832);
+      ctx.fill();
+    } else if (shape === 'crystal' || shape === 'shard') {
+      ctx.globalAlpha = 0.75;
+      ctx.fillStyle = shape === 'crystal' ? '#fff3c0' : '#f0dcff';
+      for (var c = 0; c < 3; c++) {
+        var ang = (c / 3) * 6.2832 + h * 2;
+        var px2 = bx + Math.cos(ang) * halfW * 0.42;
+        var py2 = top + halfH + Math.sin(ang) * halfH * 0.42;
+        ctx.beginPath();
+        ctx.moveTo(px2, py2 - 3.2);
+        ctx.lineTo(px2 + 1.8, py2);
+        ctx.lineTo(px2, py2 + 3.2);
+        ctx.lineTo(px2 - 1.8, py2);
+        ctx.closePath();
+        ctx.fill();
+      }
+    }
+
+    ctx.restore();
   }
 
   function drawWorld() {
@@ -900,6 +995,20 @@
         ctx.closePath();
         ctx.fillStyle = COLORS[b.t][0][lev];
         ctx.fill();
+        drawShape(b.t, BLOCKS[b.t].shape, b.x, b.y, b.z, bx, by, halfW, halfH, bh, lev);
+      }
+
+      // Flip pads read as a lit rune ring on the surface they sit in.
+      if (b.f & 1 && pads.has(padKey(b.x, b.y, b.z))) {
+        ctx.strokeStyle = 'rgba(120,246,226,' + (0.35 + 0.25 * Math.sin(elapsed * 2.4)).toFixed(3) + ')';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.moveTo(bx, by - bh + halfH * 0.45);
+        ctx.lineTo(bx + halfW * 0.55, by - bh + halfH);
+        ctx.lineTo(bx, by - bh + halfH * 1.55);
+        ctx.lineTo(bx - halfW * 0.55, by - bh + halfH);
+        ctx.closePath();
+        ctx.stroke();
       }
     }
 
@@ -910,9 +1019,9 @@
     }
   }
 
-  // ---------------------------------------------------------------------------
-  // Particles
-  // ---------------------------------------------------------------------------
+  // ===========================================================================
+  // 15. Particles
+  // ===========================================================================
   function addParticle(x, y, z, vx, vy, vz, color, size, life) {
     particles.push({ x: x, y: y, z: z, vx: vx, vy: vy, vz: vz, c: color, s: size, l: life, m: life });
   }
@@ -977,9 +1086,9 @@
     ctx.globalAlpha = 1;
   }
 
-  // ---------------------------------------------------------------------------
-  // The explorer
-  // ---------------------------------------------------------------------------
+  // ===========================================================================
+  // 16. The explorer
+  // ===========================================================================
   function drawPlayer() {
     var halfW = HW * cam.zoom, halfH = HH * cam.zoom, bh = BH * cam.zoom;
     var vzFeet = FLIP ? MIRROR - (player.z + PH) : player.z;
@@ -1012,7 +1121,7 @@
     rr(-8 * s + swing * 0.4, -3.5 * s, 7.5 * s, 4 * s, 1.8 * s); ctx.fill();
     rr(0.8 * s - swing * 0.4, -3.5 * s, 7.5 * s, 4 * s, 1.8 * s); ctx.fill();
 
-    // backpack sits on the far side of the facing direction
+    // backpack, opposite the facing side
     ctx.fillStyle = '#a87b51';
     rr(-face * 5.5 * s - 6 * s, -23 * s, 12 * s, 15 * s, 3 * s); ctx.fill();
     ctx.fillStyle = '#7f5a39';
@@ -1035,17 +1144,11 @@
     rr(-12.5 * s, -23.5 * s, 4.5 * s, 11 * s, 2 * s); ctx.fill();
     rr(8 * s, -23.5 * s, 4.5 * s, 11 * s, 2 * s); ctx.fill();
 
-    // head
+    // head and helmet
     ctx.fillStyle = '#f2c9a2';
-    ctx.beginPath();
-    ctx.arc(0, -30.5 * s, 6.6 * s, 0, 6.2832);
-    ctx.fill();
-
-    // helmet
+    ctx.beginPath(); ctx.arc(0, -30.5 * s, 6.6 * s, 0, 6.2832); ctx.fill();
     ctx.fillStyle = '#21304e';
-    ctx.beginPath();
-    ctx.arc(0, -31.5 * s, 7.2 * s, Math.PI, Math.PI * 2);
-    ctx.fill();
+    ctx.beginPath(); ctx.arc(0, -31.5 * s, 7.2 * s, Math.PI, Math.PI * 2); ctx.fill();
     ctx.fillRect(-7.2 * s, -31.5 * s, 14.4 * s, 2.6 * s);
 
     // visor
@@ -1062,24 +1165,27 @@
     ctx.lineTo(-2 * s, -42 * s);
     ctx.stroke();
     ctx.fillStyle = '#7be8d4';
-    ctx.beginPath();
-    ctx.arc(-2 * s, -42.6 * s, 1.7 * s, 0, 6.2832);
-    ctx.fill();
+    ctx.beginPath(); ctx.arc(-2 * s, -42.6 * s, 1.7 * s, 0, 6.2832); ctx.fill();
 
     // pickaxe in the leading hand while a block is in reach
     if (target && !helpOpen) {
+      var swing2 = minePulse > 0 ? Math.sin(minePulse * 9) * 0.22 : 0;
+      ctx.save();
+      ctx.translate(face * 9 * s, -17 * s);
+      ctx.rotate(swing2 * face);
       ctx.strokeStyle = '#c9a26b';
       ctx.lineWidth = 2.4 * s;
       ctx.beginPath();
-      ctx.moveTo(face * 9 * s, -17 * s);
-      ctx.lineTo(face * 17 * s, -30 * s);
+      ctx.moveTo(0, 0);
+      ctx.lineTo(face * 8 * s, -13 * s);
       ctx.stroke();
       ctx.strokeStyle = '#cfe6f2';
       ctx.lineWidth = 3 * s;
       ctx.beginPath();
-      ctx.moveTo(face * 13 * s, -33 * s);
-      ctx.lineTo(face * 21 * s, -27 * s);
+      ctx.moveTo(face * 4 * s, -16 * s);
+      ctx.lineTo(face * 12 * s, -10 * s);
       ctx.stroke();
+      ctx.restore();
     }
 
     // gravity chevrons, pointing the way the world pulls
@@ -1098,9 +1204,9 @@
     ctx.restore();
   }
 
-  // ---------------------------------------------------------------------------
-  // Target outline
-  // ---------------------------------------------------------------------------
+  // ===========================================================================
+  // 17. Cursor highlight
+  // ===========================================================================
   function drawTargetOutline() {
     if (!target || helpOpen) return;
     var halfW = HW * cam.zoom, halfH = HH * cam.zoom, bh = BH * cam.zoom;
@@ -1137,9 +1243,9 @@
     ctx.stroke();
   }
 
-  // ---------------------------------------------------------------------------
-  // Interface drawing helpers
-  // ---------------------------------------------------------------------------
+  // ===========================================================================
+  // 18. Interface helpers
+  // ===========================================================================
   function rr(x, y, w, h, r) {
     r = Math.min(r, w * 0.5, h * 0.5);
     ctx.beginPath();
@@ -1199,35 +1305,59 @@
 
   function pad2(n) { return n < 10 ? '0' + n : '' + n; }
 
-  // ---------------------------------------------------------------------------
-  // HUD
-  // ---------------------------------------------------------------------------
+  // Tiny synthesized blips. No files, no network, built on first use only.
+  var audioCtx = null;
+  function beep(freq, dur, gain) {
+    try {
+      var AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      if (!audioCtx) audioCtx = new AC();
+      if (audioCtx.state === 'suspended') audioCtx.resume();
+      var now = audioCtx.currentTime;
+      var osc = audioCtx.createOscillator();
+      var amp = audioCtx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(freq, now);
+      amp.gain.setValueAtTime(0.0001, now);
+      amp.gain.exponentialRampToValueAtTime(gain || 0.05, now + 0.012);
+      amp.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+      osc.connect(amp);
+      amp.connect(audioCtx.destination);
+      osc.start(now);
+      osc.stop(now + dur + 0.02);
+    } catch (e) { /* audio is a nicety, never a requirement */ }
+  }
+
+  // ===========================================================================
+  // 19. HUD
+  // ===========================================================================
   function drawHUD() {
     var ink = '#ecf7ff';
     var mute = 'rgba(214,232,246,0.56)';
     var accent = '#5fe0c8';
     var gold = '#f6cd63';
 
-    panel(22, 22, 304, 122, 16);
+    // title card
+    panel(22, 22, 372, 136, 16);
     text('SKYFALL ISLES', 40, 48, 21, ink, 'left', 800);
-    text('two isles, one sky', 40, 68, 12, mute, 'left', 500);
-    text('SHARDS', 40, 94, 10, mute, 'left', 700);
-    text(shards + ' / ' + GOAL, 40, 117, 22, gold, 'left', 800);
+    text('TWO ISLES, ONE SKY — press G to fall up onto the far side', 40, 70, 11, mute, 'left', 500);
+    text('SHARDS', 40, 96, 10, mute, 'left', 700);
+    text('SHARDS ' + shards + '/' + GOAL, 40, 121, 19, gold, 'left', 800);
 
-    rr(128, 111, 178, 7, 4);
+    rr(190, 115, 112, 7, 4);
     ctx.fillStyle = 'rgba(255,255,255,0.12)';
     ctx.fill();
     if (shards > 0) {
-      rr(128, 111, Math.max(4, 178 * clamp(shards / GOAL, 0, 1)), 7, 4);
+      rr(190, 115, Math.max(4, 112 * clamp(shards / GOAL, 0, 1)), 7, 4);
       ctx.fillStyle = gold;
       ctx.fill();
     }
-    text('FALLS ' + falls, 306, 94, 10, mute, 'right', 700);
+    text('FALLS ' + falls, 374, 96, 10, mute, 'right', 700);
 
+    // day plate
     panel(VW - 250, 22, 228, 122, 16);
     var mins = Math.floor(dayT * 1440);
-    text('DAY ' + dayNum, VW - 228, 46, 18, ink, 'left', 800);
-    text(pad2(Math.floor(mins / 60)) + ':' + pad2(mins % 60), VW - 42, 46, 16, mute, 'right', 700);
+    text('DAY ' + dayNum + '  ' + pad2(Math.floor(mins / 60)) + ':' + pad2(mins % 60), VW - 228, 46, 16, ink, 'left', 800);
 
     ctx.beginPath();
     ctx.arc(VW - 208, 88, 15, 0, 6.2832);
@@ -1305,9 +1435,9 @@
     }
   }
 
-  // ---------------------------------------------------------------------------
-  // Help overlay
-  // ---------------------------------------------------------------------------
+  // ===========================================================================
+  // 20. Help overlay
+  // ===========================================================================
   function drawHelp() {
     var w = 690, h = 510, x = (VW - w) * 0.5, y = (VH - h) * 0.5;
     var ink = '#ecf7ff', mute = 'rgba(214,232,246,0.62)', accent = '#5fe0c8';
@@ -1355,9 +1485,9 @@
     text('Bring ' + GOAL + ' shards home. Fall off and the sky returns you, one more fall on the tally.', x + 40, ry + 74, 13, mute, 'left', 500);
   }
 
-  // ---------------------------------------------------------------------------
-  // Frame
-  // ---------------------------------------------------------------------------
+  // ===========================================================================
+  // 21. Frame
+  // ===========================================================================
   function drawFrame() {
     drawSky();
 
@@ -1383,6 +1513,7 @@
 
   var lastFrame = 0;
   var shotFrames = 0;
+
   function frame(now) {
     var dt = (now - lastFrame) / 1000;
     lastFrame = now;
@@ -1392,6 +1523,7 @@
     if (!staged && !helpOpen) {
       step(dt);
     } else {
+      // A staged scene or an open help card only breathes; the sim is frozen.
       elapsed += dt * 0.4;
       updateCamera(dt, false);
       updateParticles(dt * 0.4);
@@ -1401,6 +1533,7 @@
     }
 
     drawFrame();
+
     if (staged) {
       shotFrames++;
       if (shotFrames > 2) window.__shotReady = true;
@@ -1408,9 +1541,9 @@
     requestAnimationFrame(frame);
   }
 
-  // ---------------------------------------------------------------------------
-  // Restart
-  // ---------------------------------------------------------------------------
+  // ===========================================================================
+  // 22. Regenerate (R)
+  // ===========================================================================
   function restart() {
     seed = (seed * 1103515245 + 12345) & 0x7fffffff;
     generate(seed);
@@ -1427,11 +1560,12 @@
     updateCamera(0, true);
     updateTarget();
     toast = { text: 'A NEW SKY', sub: 'press G to fall upward', t: 2.6 };
+    beep(420, 0.1);
   }
 
-  // ---------------------------------------------------------------------------
-  // Input
-  // ---------------------------------------------------------------------------
+  // ===========================================================================
+  // 23. Input
+  // ===========================================================================
   function onKeyDown(e) {
     if (e.code === 'KeyH') {
       if (!e.repeat) { helpOpen = !helpOpen; keys.clear(); }
@@ -1499,11 +1633,11 @@
     }, { passive: false });
   }
 
-  // ---------------------------------------------------------------------------
-  // Screenshot staging: ?shot=wide|flip|mine|hud
-  // ---------------------------------------------------------------------------
+  // ===========================================================================
+  // 24. Shot staging: ?shot=wide|flip|mine|hud
+  // ===========================================================================
   function stageShot(name) {
-    generate(7);
+    generate(seed);
     resetInventory();
     player.g = -1;
     FLIP = false;
@@ -1521,7 +1655,7 @@
       shards = 4;
       dayT = 0.40;
 
-      // a crater the explorer dug, and placed blocks above it
+      // a crater the explorer dug, and placed blocks beside it
       for (var dx = -2; dx <= 2; dx++) {
         for (var dy = -2; dy <= 2; dy++) {
           if (dx * dx + dy * dy > 4) continue;
@@ -1644,7 +1778,7 @@
       return;
     }
 
-    // hud
+    // hud: the explorer walking the underside isle
     shards = 8;
     falls = 1;
     dayT = 0.63;
@@ -1674,9 +1808,9 @@
     toast = { text: 'DEEPORE SHARD', sub: '8 of ' + GOAL + ' recovered', t: 6 };
   }
 
-  // ---------------------------------------------------------------------------
-  // Boot
-  // ---------------------------------------------------------------------------
+  // ===========================================================================
+  // 25. Boot
+  // ===========================================================================
   function boot() {
     buildPalette();
     buildStars();
@@ -1712,3 +1846,4 @@
 </script>
 </body>
 </html>
+

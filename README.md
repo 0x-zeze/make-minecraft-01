@@ -1,23 +1,40 @@
 # Skyfall Isles
 
-A small isometric voxel sandbox that runs in one HTML file. Two islands float in
-the same sky — one right side up, one mirrored on its underside — and you can mine,
-build and walk across both by flipping gravity.
+A small isometric voxel sandbox that lives in one HTML file. Two islands hang in the
+same sky — one right side up, one mirrored onto its underside — and you can mine,
+build and walk across both by turning gravity around.
 
-Open `game/index.html` in a desktop browser. No build step, no network requests, no
-dependencies.
+Open `game/index.html` in a desktop browser. There is no build step, no network
+request, no dependency and no asset file: the CSS, the world generator, the renderer,
+the physics and the HUD are all inline, and every sound is synthesised on the fly.
 
 ## The twist
 
-Gravity is a button. Press **G** and the world's pull reverses: you fall upward, land
-on the mirrored island hanging above you, and the camera rolls over with the new
-floor. Press **G** again to fall back. The two islands share one world, so the ore
-that grows on the underside (**deepore**) can only be reached by flipping, and the
-ore on top (**sunore**) only from the right way up.
+Gravity is a button. Press **G** and the pull reverses: you fall upward, land on the
+mirrored island hanging over your head, and the camera rolls over so the new floor is
+still under your feet. Press **G** again to fall back.
 
-Bring 12 shards home — 6 sunore from the topside, 6 deepore from the underside. Fall
-off an edge and the sky catches you and returns you to the island, adding one to your
-fall tally.
+Both islands are one world, stamped through the middle of the sky. That is why the
+ores are split: **sunore** grows on the topside and **deepore** on the far side, each
+seam with a twin in the other world. You cannot collect all twelve shards without
+spending time on both faces.
+
+Bring 12 shards home — 6 sunore from the top island, 6 deepore from the underside.
+Step off an edge and the sky catches you and sets you back on the island, adding one
+to your fall tally.
+
+## How to play
+
+1. Walk to a glowing seam and break it with the left mouse button. Ore pays a shard
+   and a block for your inventory.
+2. Press **G** where you want the far side. The world tips, you fall up, and the
+   underside island becomes the floor.
+3. Mine the deepore there, flip back, and keep going until the counter reads 12/12.
+4. Build with what you mine — right mouse places the hotbar block against the face
+   you are pointing at. Bridges, towers and staircases all work.
+
+The sky runs a full day cycle: the light fades, the stars come out, the ore glows
+harder at night. Press **R** for a fresh island from a new seed.
 
 ## Controls
 
@@ -25,26 +42,35 @@ fall tally.
 | --- | --- |
 | `W A S D` / arrow keys | Walk (screen-aligned) |
 | `Space` | Jump |
-| `G` | Flip gravity |
+| `G` | Flip gravity — fall up onto the far side |
 | Left mouse | Mine the highlighted block |
 | Right mouse | Place the selected block |
 | `1`–`5` | Pick a hotbar block (loam, cloudstone, cloudwood, mistleaf, skyrock) |
-| Mouse wheel | Zoom |
+| Mouse wheel | Zoom the camera |
 | `H` | Toggle the controls card |
 | `R` | Regenerate the world and restart |
 | `Esc` | Close the controls card |
 
 ## Blocks
 
-Loam, skyrock, cloudstone, cloudwood and mistleaf are building blocks; sunore and
-deepore are the glowing ores that drop shards; mistwater pools on the island surface.
-The day/night cycle shifts the sky, the light and the ore glow.
+Eight blocks, each with its own colour, shade and face detail:
+
+| Block | Where it lives |
+| --- | --- |
+| **loam** | The grassy crust of both islands |
+| **skyrock** | The deep body of the islands |
+| **cloudstone** | The pale band just under the surface |
+| **cloudwood** | Trunks of the cloudwood trees |
+| **mistleaf** | Their canopies, mirrored on the far side too |
+| **sunore** | Glowing seams in the topside crust — one shard each |
+| **deepore** | The same seams reflected, reachable only upside down |
+| **mistwater** | Still pools on the surface, and hanging pools below |
 
 ## Screenshots
 
-`1-wide.jpg` is the cover: both islands at dusk. `2-flip.jpg` catches the gravity
-flip mid-fall, `3-mine.jpg` a sunore seam in a dug crater, and `4-hud.jpg` the
-underside isle with the HUD. They are real renders of the staged scenes listed in
+`1-wide.jpg` is the cover: both islands, dusk, one sky. `2-flip.jpg` catches the
+gravity flip mid-fall, `3-mine.jpg` a sunore seam in a dug crater, and `4-hud.jpg`
+the underside isle with the full HUD. They are real renders of the staged scenes in
 `shots.json`, produced by `scripts/shoot.mjs`:
 
 ```bash
@@ -53,7 +79,18 @@ npx playwright-core install chromium   # if no browser is cached
 npm run shots
 ```
 
-The game stages each scene from `?shot=wide|flip|mine|hud&seed=7`.
+The game stages each scene from the URL, so any browser can reproduce them:
+
+```
+game/index.html?shot=wide&seed=7
+game/index.html?shot=flip&seed=7
+game/index.html?shot=mine&seed=7
+game/index.html?shot=hud&seed=7
+```
+
+`shot=wide|flip|mine|hud` locks the simulation into that one scene; `seed` picks the
+world, and every run with the same seed is byte-for-byte the same island. Without a
+`shot` parameter the game starts normally.
 
 ## Layout
 
